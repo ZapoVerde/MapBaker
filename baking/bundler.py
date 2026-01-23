@@ -1,15 +1,14 @@
 """
 @file scripts/baking/bundler.py
-@stamp 2025-12-29T18:10:00+08:00
+@stamp 2026-01-23T18:40:00+08:00
 @architectural-role Asset Bundler
-@description Implements the A10 Storage Specification. Packs loose tile assets
-             into optimized binary bundles.
-             Refactored to use 'binary_utils' and the 32-byte Universal Header (A2),
-             replacing the legacy 64-byte header format.
+@description Implements the A10 Storage Specification. Packs Visuals, Physics, and Vectors
+             into optimized 'Composite Bundles' (.pak) for streaming.
+             Updated to support the multi-payload GSALPAK format.
 @core-principles
-  1. COST OPTIMIZATION: Reduces file count by ~93% to save API costs.
+  1. COMPOSITE CONTAINER: One file per sector containing all data types (Vis, Phys, Vec).
   2. UNIVERSAL COMPLIANCE: Uses binary_utils for header generation (A2).
-  3. SPATIAL LOCALITY: Groups assets commonly accessed together.
+  3. NESTED BLOBS: The 'Vectors' payload is itself a mini-container (VPAK) of buildings/rubble.
 @contract
   assertions:
     purity: stateful
@@ -29,163 +28,180 @@ import binary_utils
 # --- CONSTANTS ---
 
 # Magic Bytes
-PAK_MAGIC = b'GSALPAK\x00' # Satellite
-VPAK_MAGIC = b'GSALVPAK'  # Vector
+PAK_MAGIC = b'GSALPAK\x00' # Composite Bundle
+VPAK_MAGIC = b'GSALVPAK'  # Internal Vector Blob
 
-# Type IDs (arbitrary unique IDs for the engine)
-TYPE_PAK = 10
-TYPE_VPAK = 11
+# Composite Entry Types (A10 Spec)
+TYPE_VIS_16 = 0  # WebP Texture (Parent)
+TYPE_HGT_16 = 2  # Uint16 Heightmap
+TYPE_VEC_BIN = 3 # Vector Blob (Nested VPAK)
 
 VERSION = 1
 
-# Index Formats
-# 1. GSALPAK Index Entry (Satellite Grid)
-# lx(B), ly(B), res(H), offset(I), length(I) = 12 bytes
-PAK_INDEX_FMT = '<BBHII'
-PAK_INDEX_STRIDE = 12
+# GSALPAK Index Entry (32 bytes)
+# type(B), lx(B), ly(B), res(B), offset(I), length(I), pad(20x)
+PAK_INDEX_FMT = '<BBBBI12x' # Adjusted padding to match 32 bytes (1+1+1+1 + 4+4 + 20 = 32)
+# Wait, A10 Spec says: 
+# Offset 0: Type (1)
+# Offset 1: LocalX (1)
+# Offset 2: LocalY (1)
+# Offset 3: Reserved (1)
+# Offset 4: Offset (4)
+# Offset 8: Length (4)
+# Offset 12: Padding (20)
+# Total: 32 bytes.
+# Struct format: B B B B I I 20x 
+PAK_INDEX_FMT = '<BBBBI I 20x'
 
-# 2. GSALVPAK Blob Entry (Named Vector Blobs)
-# name(32s), offset(I), length(I), res(8x) = 48 bytes
+# GSALVPAK Index Entry (48 bytes) - For the internal vector blob
+# name(32s), offset(I), length(I), res(8x)
 VPAK_BLOB_FMT = '<32sII8x'
 VPAK_BLOB_STRIDE = 48
 
-def pack_vector_bundle(tile_dir, output_path):
+def _create_vector_payload(tile_dir):
     """
-    Packs buildings.bin, rubble.bin, and building_index.bin into a single .pak file.
-    Uses A2 Universal Header.
-    
-    Args:
-        tile_dir (str): Directory containing the loose .bin files.
-        output_path (str): Destination path for the .pak bundle.
+    Internal helper. Aggregates buildings.bin, rubble.bin, etc. into a single VPAK byte blob.
+    Returns bytes or None if empty.
     """
     files_to_pack = ['buildings.bin', 'building_index.bin', 'rubble.bin']
     blobs = []
     
-    # 1. Read Blobs
+    # 1. Read Files
     for fname in files_to_pack:
         fpath = os.path.join(tile_dir, fname)
         if os.path.exists(fpath):
             with open(fpath, 'rb') as f:
                 data = f.read()
-                blobs.append({
-                    'name': fname.encode('utf-8'),
-                    'data': data
-                })
+                # Only pack if data exists
+                if len(data) > 0:
+                    blobs.append({
+                        'name': fname.encode('utf-8'),
+                        'data': data
+                    })
     
     if not blobs:
-        return False
+        return None
         
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    
-    # 2. Calculate Sizes
+    # 2. Construct VPAK in memory
     count = len(blobs)
     index_size = count * VPAK_BLOB_STRIDE
     data_size = sum(len(b['data']) for b in blobs)
-    total_payload_size = index_size + data_size
+    total_size = index_size + data_size
     
-    with open(output_path, 'wb') as f:
-        # 3. Write Universal Header (32 bytes)
-        binary_utils.write_header(
-            f,
-            VPAK_MAGIC,
-            VERSION,
-            TYPE_VPAK,
-            count,
-            total_payload_size
-        )
+    # Header is 32 bytes
+    header = struct.pack(
+        binary_utils.HEADER_FORMAT,
+        VPAK_MAGIC,
+        VERSION,
+        11, # Type ID for VPAK
+        count,
+        total_size
+    )
+    
+    buffer = bytearray()
+    buffer.extend(header)
+    
+    current_offset = 32 + index_size
+    
+    # Write Index
+    for blob in blobs:
+        buffer.extend(struct.pack(
+            VPAK_BLOB_FMT,
+            blob['name'],
+            current_offset,
+            len(blob['data'])
+        ))
+        current_offset += len(blob['data'])
         
-        # 4. Write Index
-        # Offsets are relative to the START of the file (Header + Index + Data)
-        # Header is 32 bytes.
-        current_offset = 32 + index_size
+    # Write Data
+    for blob in blobs:
+        buffer.extend(blob['data'])
         
-        for blob in blobs:
-            f.write(struct.pack(
-                VPAK_BLOB_FMT,
-                blob['name'],
-                current_offset,
-                len(blob['data'])
-            ))
-            current_offset += len(blob['data'])
-            
-        # 5. Write Payloads
-        for blob in blobs:
-            f.write(blob['data'])
-            
-    return True
+    return bytes(buffer)
 
-def pack_satellite_bundle(base_dir, zoom, bx, by, output_path):
+def pack_composite_bundle(tile_dir, visual_path, height_path, output_path):
     """
-    Packs 16 Z-level tiles (4x4 grid) into a single bundle.
-    Formula: Parent bundle (BX, BY) contains children (BX*4 + x, BY*4 + y)
-    Uses A2 Universal Header.
+    Generates the final GSALPAK Composite Bundle.
+    
+    Args:
+        tile_dir (str): Directory containing vector bins.
+        visual_path (str): Path to the generated WebP image.
+        height_path (str): Path to the Z16 Uint16 heightmap.
+        output_path (str): Final destination .pak file.
     """
-    tiles = []
+    entries = []
     
-    # Iterate 4x4 subgrid
-    for ly in range(4):
-        for lx in range(4):
-            tx = bx * 4 + lx
-            ty = by * 4 + ly
+    # 1. Prepare Visuals (Type 0)
+    if visual_path and os.path.exists(visual_path):
+        with open(visual_path, 'rb') as f:
+            data = f.read()
+            entries.append({
+                'type': TYPE_VIS_16,
+                'lx': 0, 'ly': 0,
+                'data': data
+            })
             
-            # Construct path (standard XYZ layout)
-            tile_path = os.path.join(base_dir, str(tx), f"{ty}.jpg") # Assuming jpg/png source
+    # 2. Prepare Physics (Type 2)
+    if height_path and os.path.exists(height_path):
+        with open(height_path, 'rb') as f:
+            data = f.read()
+            entries.append({
+                'type': TYPE_HGT_16,
+                'lx': 0, 'ly': 0,
+                'data': data
+            })
             
-            if os.path.exists(tile_path):
-                with open(tile_path, 'rb') as f:
-                    tiles.append({
-                        'lx': lx,
-                        'ly': ly,
-                        'data': f.read()
-                    })
-    
-    if not tiles:
+    # 3. Prepare Vectors (Type 3)
+    vec_data = _create_vector_payload(tile_dir)
+    if vec_data:
+        entries.append({
+            'type': TYPE_VEC_BIN,
+            'lx': 0, 'ly': 0,
+            'data': vec_data
+        })
+        
+    if not entries:
         return False
         
+    # 4. Serialize Composite Bundle
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     
-    # Header (32)
-    # Index: We stick to 16 slots fixed for the grid, or dynamic?
-    # Spec A10 originally said 16 slots. A2 Header 'Count' implies active items.
-    # Let's write 16 slots to map the 4x4 grid deterministically.
-    slot_count = 16
-    index_size = slot_count * PAK_INDEX_STRIDE
-    
-    # Calculate payload size (Index + Data)
-    data_size = sum(len(t['data']) for t in tiles)
-    total_payload_size = index_size + data_size
+    count = len(entries)
+    # Index Entry Size is 32 bytes
+    index_size = count * 32 
+    payload_size = sum(len(e['data']) for e in entries)
     
     with open(output_path, 'wb') as f:
-        # Write Header
+        # Write Universal Header (32 bytes)
+        # Type ID 10 = Composite Bundle
         binary_utils.write_header(
             f,
             PAK_MAGIC,
             VERSION,
-            TYPE_PAK,
-            slot_count,
-            total_payload_size
+            10, 
+            count,
+            index_size + payload_size
         )
         
-        # Calculate offsets
         current_offset = 32 + index_size
-        tile_map = {(t['lx'], t['ly']): t for t in tiles}
         
-        # Write 16 Index Entries (Row Major)
-        for ly in range(4):
-            for lx in range(4):
-                if (lx, ly) in tile_map:
-                    blob = tile_map[(lx, ly)]
-                    length = len(blob['data'])
-                    f.write(struct.pack(PAK_INDEX_FMT, lx, ly, 0, current_offset, length))
-                    current_offset += length
-                else:
-                    # Empty slot
-                    f.write(struct.pack(PAK_INDEX_FMT, lx, ly, 0, 0, 0))
-        
-        # Write Data (only for existing tiles)
-        for ly in range(4):
-            for lx in range(4):
-                if (lx, ly) in tile_map:
-                    f.write(tile_map[(lx, ly)]['data'])
-                    
+        # Write Index
+        for e in entries:
+            length = len(e['data'])
+            # fmt: <BBBBI I 20x
+            f.write(struct.pack(
+                PAK_INDEX_FMT,
+                e['type'],
+                e['lx'],
+                e['ly'],
+                0, # Reserved
+                current_offset,
+                length
+            ))
+            current_offset += length
+            
+        # Write Payloads
+        for e in entries:
+            f.write(e['data'])
+            
     return True

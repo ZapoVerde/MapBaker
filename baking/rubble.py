@@ -1,32 +1,41 @@
 """
 @file scripts/baking/rubble.py
-@stamp 2025-12-24T23:15:00Z
+@stamp 2026-01-23T22:00:00+08:00
 @architectural-role Destruction System
 @description Generates pre-calculated debris fields for building destruction.
              Uses Rejection Sampling to place debris slots strictly within building
              footprints and packs them into the A5 binary format.
 @core-principles
-1. DETERMINISM: Uses building properties to seed the random number generator.
-2. PHYSICALITY: Debris must spawn inside the building walls (Rejection Sampling).
-3. BINARY PACKING: Outputs the 20-byte GSALRUBL struct.
+  1. DETERMINISM: Uses building properties to seed the random number generator.
+  2. PHYSICALITY: Debris must spawn inside the building walls (Rejection Sampling).
+  3. CONFIG DRIVEN: Uses scripts/config.py for density and slot limits.
+  4. BINARY PACKING: Outputs the 20-byte GSALRUBL struct.
+@api-declaration
+  - generate_rubble(index_list: list) -> bytearray
+@contract
+  assertions:
+    purity: pure
+    state_ownership: none
+    external_io: none
 """
 
 import struct
 import random
 import math
+import sys
+import os
 from shapely.geometry import Polygon, Point
 
-# --- CONSTANTS ---
-# A5.6 Rubble Slot: off_x(f), off_z(f), rot(f), scale(f), type(B), pad(3x)
-# Stride: 4+4+4+4+1+3 = 20 bytes
+# Ensure pipeline imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import config
+
+# --- BINARY SPECS (A5) ---
+# Format: off_x(f), off_z(f), rot(f), scale(f), type(B), pad(3x)
+# Stride: 20 bytes
 RUBBLE_FORMAT = '<ffffB3x'
 RUBBLE_STRIDE = 20
-
-# Configuration
-DENSITY_FACTOR = 20.0  # One slot per 20m²
-MIN_SLOTS = 1
-MAX_SLOTS = 20
-MAX_ATTEMPTS = 10      # Multiplier for rejection sampling attempts
 
 def generate_rubble(index_list):
     """
@@ -42,6 +51,13 @@ def generate_rubble(index_list):
     rubble_buffer = bytearray()
     total_slot_count = 0
     
+    # Load Config
+    cfg = config.DESTRUCTION
+    density = cfg['DENSITY_FACTOR']
+    min_slots = cfg['MIN_SLOTS']
+    max_slots = cfg['MAX_SLOTS']
+    max_attempts_mult = cfg['MAX_ATTEMPTS']
+
     for meta in index_list:
         # 1. Deterministic Seeding
         # Seed with ID + Centroid to ensure repeatable builds
@@ -50,7 +66,7 @@ def generate_rubble(index_list):
         
         # 2. Calculate Capacity
         area = meta['area']
-        target_slots = max(MIN_SLOTS, min(MAX_SLOTS, int(area / DENSITY_FACTOR)))
+        target_slots = max(min_slots, min(max_slots, int(area / density)))
         
         # 3. Rejection Sampling
         # Generate random points in bounding box, keep if inside polygon
@@ -59,7 +75,7 @@ def generate_rubble(index_list):
         
         valid_slots = []
         attempts = 0
-        max_tries = target_slots * MAX_ATTEMPTS
+        max_tries = target_slots * max_attempts_mult
         
         while len(valid_slots) < target_slots and attempts < max_tries:
             attempts += 1

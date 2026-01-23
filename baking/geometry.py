@@ -1,14 +1,14 @@
 """
 @file scripts/baking/geometry.py
-@stamp 2026-01-23T16:30:00+08:00
+@stamp 2026-01-23T21:30:00+08:00
 @architectural-role Geometry Orchestrator
 @description Coordinates the transformation of raw OSM data into binary assets.
              Delegates to sub-modules for Clipping, Classification, and Meshing.
              Implements "Micro-Cover" logic: inflates linear vegetation vectors 
-             (hedges, tree rows) into physical 3D geometry (Type 5) for tactical cover.
+             (hedges, tree rows) into physical 3D geometry using Config parameters.
 @core-principles
   1. ORCHESTRATION ONLY: Contains logic flow, not math. Delegates implementation details.
-  2. GEOMETRY INFLATION: Converts 1D linear features (hedges) into 2D polygons for meshing.
+  2. CONFIG DRIVEN: Uses scripts/config.py for vegetation dimensions and IDs.
   3. METADATA ENRICHMENT: Prepares the geometric metadata required for the Rubble system.
 @api-declaration
   - process_tile(raw_buildings, raw_vegetation, tile_bounds) -> (bytes, list)
@@ -20,14 +20,15 @@
 """
 
 import math
+import sys
+import os
 from shapely.geometry import LineString, Polygon
-from .geom import clipping, classification, meshing
 
-# --- CONSTANTS ---
-# Default attributes for Micro-Cover
-VEG_TYPE_ID = 5      # Maps to Vegetation row in Texture Atlas (Leaves/Hedge)
-VEG_HEIGHT_M = 2.5   # Generic height for hedges/scrub (provides concealment, not full blocked LOS)
-VEG_WIDTH_M = 1.5    # Buffer radius (Total width = 3.0m)
+# Ensure pipeline imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import config
+from .geom import clipping, classification, meshing
 
 def process_tile(raw_buildings, raw_vegetation, tile_bounds):
     """
@@ -58,6 +59,7 @@ def process_tile(raw_buildings, raw_vegetation, tile_bounds):
             continue
             
         # B. Attribute Classification
+        # Now uses Config internally via classification.py
         b_type, height = classification.get_building_attributes(rb['tags'])
         
         # C. Mesh & Index
@@ -65,6 +67,11 @@ def process_tile(raw_buildings, raw_vegetation, tile_bounds):
         local_id += 1
 
     # --- 2. PROCESS VEGETATION (Micro-Cover) ---
+    # Load Config Constants for Micro-Cover
+    veg_type_id = config.BUILDING_TYPES['VEGETATION']
+    veg_height = config.MICRO_COVER['HEIGHT_M']
+    veg_width = config.MICRO_COVER['WIDTH_M']
+
     for rv in raw_vegetation:
         raw_pts = rv['pts']
         if not raw_pts or len(raw_pts) < 2:
@@ -81,10 +88,10 @@ def process_tile(raw_buildings, raw_vegetation, tile_bounds):
             shapes_to_clip.append(Polygon(raw_pts))
         else:
             # It's linear (hedge/tree_row). Buffer it to create volume.
-            # Buffer radius of 1.5m creates a 3m thick wall.
+            # Buffer radius creates thickness (Total width = radius * 2).
             # cap_style=2 (Flat), join_style=2 (Mitre) for boxy, low-poly shapes
             line = LineString(raw_pts)
-            buffered = line.buffer(VEG_WIDTH_M, cap_style=2, join_style=2) 
+            buffered = line.buffer(veg_width, cap_style=2, join_style=2) 
             
             if buffered.geom_type == 'Polygon':
                 shapes_to_clip.append(buffered)
@@ -108,8 +115,8 @@ def process_tile(raw_buildings, raw_vegetation, tile_bounds):
             # These will be baked into the physics bin, allowing units to collide with hedges.
             _process_fragments(
                 fragments, 
-                VEG_TYPE_ID, 
-                VEG_HEIGHT_M, 
+                veg_type_id, 
+                veg_height, 
                 local_id, 
                 vertex_buffer, 
                 index_list

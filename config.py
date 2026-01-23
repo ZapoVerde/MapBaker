@@ -1,12 +1,15 @@
 """
 @file scripts/config.py
-@stamp 2025-12-21T17:25:00Z
+@stamp 2026-01-23T21:45:00+08:00
 @architectural-role Configuration
-@description Centralized engine-wide constants for theatre asset generation. Defines the Integer Zoom stack, Road Styling parameters for rasterization, and global resolution levers.
+@description Centralized engine-wide constants for theatre asset generation. 
+             Defines Visual Palette, NLCD Thresholds, Infrastructure Styles, 
+             Physical Analysis constants, Building Classification, Procedural Geometry,
+             AND Destruction Generation rules.
 @core-principles
-1. IS the source of truth for global engine constants and standard file naming conventions.
-2. MUST NOT contain theatre-specific origin or spatial boundary data.
-3. DELEGATES theatre identity and projection parameters to the manifest.json Primary Source of Truth (PSOT).
+  1. SINGLE SOURCE OF TRUTH: Defines visuals, logic, and game balance constants.
+  2. NO LEGACY GHOSTS: Deprecated zoom levels and tile sizes have been pruned.
+  3. STYLE & PHYSICS AUTHORITY: Dictates the "Sim-Cade" aesthetic and physical traversal rules.
 @contract
   assertions:
     purity: pure
@@ -15,73 +18,118 @@
 """
 
 import os
+import numpy as np
 
 # --- GLOBAL ENGINE CALIBRATION ---
-
-# Vertical headroom in meters.
-# Used as the denominator for 16-bit I;16 normalization (0 - 65535).
-# A value of 4000.0 allows for high-altitude peaks without clipping.
 MAX_ENGINE_HEIGHT = 4000.0 
 
 # --- RESOLUTION STANDARDS ---
+TEXTURE_SIZE = 2048        # Physics (heightmap_global.bin) & Logic (data.png)
+VISUAL_TEXTURE_SIZE = 4096 # Visual Monolith (monolith.png)
 
-# 1. Standard Web Mercator Tile Size
-TILE_SIZE = 256
-
-# 2. Physical Simulation Resolution (Heightmap)
-# Calibrated for BitECS memory footprint and TerrainScanner CPU efficiency.
-# NOW GENERATED AS A 16-BIT BINARY FILE (2048x2048x2 bytes = 8MB).
-TEXTURE_SIZE = 2048
-
-# 3. Visual Foundation Resolution (Monoliths)
-# 4096px = ~24m/pixel at 100km scale; ensures sub-meter precision at 600x zoom.
-VISUAL_TEXTURE_SIZE = 4096
-
-# 4. Standard Operational Zoom
-# The default zoom level for Satellite JIT tiles.
-SAT_ZOOM_LEVEL = 13
-
-# 5. Integer Zoom Stack (The Integer Lock)
-# The pipeline bakes tiles specifically for these zoom levels to ensure 1:1 pixel mapping.
-# Interpolation between these levels is forbidden in the view layer to prevent blur.
-ZOOM_LEVELS = [13, 14, 15, 16, 17]
-
-# --- BAKED INFRASTRUCTURE STYLES ---
-
-# "Google Maps" style road definition for rasterization.
-# Widths are in meters. Colors are RGB tuples.
-ROAD_STYLES = {
-    'motorways':   {'w': 14.0, 'fill': (248, 193, 75),  'case': (219, 169, 64)}, # Orange
-    'primaries':   {'w': 12.0, 'fill': (255, 255, 255), 'case': (190, 190, 190)}, # White/Grey
-    'secondaries': {'w': 9.0,  'fill': (255, 255, 255), 'case': (200, 200, 200)}, # White
-    'residential': {'w': 7.0,  'fill': (255, 255, 255), 'case': (210, 210, 210)}, # White
-    'tracks':      {'w': 3.0,  'fill': (255, 255, 255), 'case': (180, 180, 180)}, # Narrow
+# --- TERRAIN ANALYSIS CONFIG ---
+TERRAIN_ANALYSIS = {
+    'METERS_PER_PIXEL_Z18': 0.6,
+    'DITCH_THRESHOLD': 0.8,
+    'RIDGE_THRESHOLD': 1.2,
+    'KERNEL_SIZE': 9
 }
 
-# --- VIEW LAYER CONSTANTS (Reference) ---
+# --- BUILDING CLASSIFICATION ---
+BUILDING_TYPES = {
+    'RESIDENTIAL': 0, 
+    'INDUSTRIAL': 1,  
+    'COMMERCIAL': 2,  
+    'CIVIC': 3,       
+    'TOWER': 4,       
+    'VEGETATION': 5   
+}
 
-# Fog settings for Action Mode (30-degree tilt)
-# These values are used to tune the 'fog' distance in the baking process if needed,
-# or as a reference for the frontend R3F scene.
-FOG_CONFIG = {
-    'color': '#87CEEB', # Sky Blue
-    'density': 0.000025 # Exponential fog density
+BUILDING_HEIGHTS = {
+    'DEFAULT': 6.0,
+    'LEVEL_M': 3.5,
+    'INDUSTRIAL': 8.0,
+    'COMMERCIAL': 12.0,
+    'CIVIC': 15.0,
+    'TOWER': 40.0,
+    'MIN_CLAMP': 2.0
+}
+
+# --- MICRO-COVER (PROCEDURAL GEOMETRY) ---
+MICRO_COVER = {
+    'HEIGHT_M': 2.5,  # Height of generated hedge geometry
+    'WIDTH_M': 1.5    # Radius of buffer (Total width = 3.0m)
+}
+
+# --- DESTRUCTION (RUBBLE GENERATION) ---
+# Controls the density and placement of pre-baked debris fields.
+DESTRUCTION = {
+    'DENSITY_FACTOR': 20.0, # One debris slot per 20m² of footprint
+    'MIN_SLOTS': 1,         # Minimum chunks per building
+    'MAX_SLOTS': 20,        # Maximum chunks per building (Performance cap)
+    'MAX_ATTEMPTS': 10      # Rejection sampling multiplier
+}
+
+# --- VISUAL PALETTE (A3 Spec) ---
+PALETTE = {
+    'PAPER_TAN':      (224, 216, 200),
+    'TACTICAL_GREEN': (70, 100, 70),
+    'FARMLAND_GOLD':  (210, 195, 140),
+    'URBAN_GREY':     (140, 140, 150),
+    'WATER_BLUE':     (141, 168, 196),
+    'ROAD_GREY':      (80, 80, 80),
+    'INK_BLACK':      (0, 0, 0),
+}
+
+# --- NLCD CLASSIFICATION THRESHOLDS (OpenCV HSV) ---
+NLCD_THRESHOLDS = {
+    'FOREST': {
+        'LOWER': np.array([60, 20, 20]),
+        'UPPER': np.array([140, 255, 255])
+    },
+    'FARMLAND': {
+        'LOWER': np.array([15, 20, 20]),
+        'UPPER': np.array([55, 255, 255])
+    },
+    'URBAN': {
+        'LOWER_A': np.array([0, 10, 20]),
+        'UPPER_A': np.array([10, 255, 255]),
+        'LOWER_B': np.array([150, 10, 20]),
+        'UPPER_B': np.array([179, 255, 255])
+    }
+}
+
+# --- INFRASTRUCTURE STYLES (Visuals) ---
+VISUAL_STYLES = {
+    'water': {
+        'river':   {'width': 4, 'color': PALETTE['WATER_BLUE']},
+        'canal':   {'width': 2, 'color': PALETTE['WATER_BLUE']},
+        'stream':  {'width': 1, 'color': PALETTE['WATER_BLUE']},
+        'default': {'width': 1, 'color': PALETTE['WATER_BLUE']}
+    },
+    'road': {
+        'motorway':    {'width': 6, 'color': PALETTE['ROAD_GREY']},
+        'trunk':       {'width': 6, 'color': PALETTE['ROAD_GREY']},
+        'primary':     {'width': 5, 'color': PALETTE['ROAD_GREY']},
+        'secondary':   {'width': 5, 'color': PALETTE['ROAD_GREY']},
+        'tertiary':    {'width': 3, 'color': PALETTE['ROAD_GREY']},
+        'residential': {'width': 3, 'color': PALETTE['ROAD_GREY']},
+        'track':       {'width': 2, 'color': PALETTE['ROAD_GREY']},
+        'service':     {'width': 2, 'color': PALETTE['ROAD_GREY']},
+        'default':     {'width': 2, 'color': PALETTE['ROAD_GREY']}
+    }
 }
 
 # --- PATH & NAMESPACE PROTOCOLS ---
-
 PROJECT_ROOT = os.getcwd()
-
-# Directory relative to project root for all generated assets
 THEATRE_ASSETS_ROOT = "public/assets/theatres"
-
-# Standardized Filenames for the 2.5D Engine (Internal Theatre Folder)
 MANIFEST_FILENAME = 'manifest.json'
-HEIGHT_FILENAME = 'heightmap.bin' # Raw 16-bit binary (Uint16 Array)
-LOGIC_FILENAME = 'data.png'      # RGB Strategic Splat Map
-SAT_FILENAME = 'monolith.jpg'    # Foundation visual layer
-TOPO_FILENAME = 'topo-monolith.jpg' # Foundation topographic layer
-VECTORS_FILENAME = 'vectors.json' # 2.5D Tactical Objects
-LANDCLASS_FILENAME = 'landclass.json' # Build-time area definitions
-# R2 Storage Configuration
+HEIGHT_FILENAME = 'heightmap.bin'
+LOGIC_FILENAME = 'data.png'
+SAT_FILENAME = 'monolith.jpg'
+TOPO_FILENAME = 'topo-monolith.jpg'
+VECTORS_FILENAME = 'vectors.json'
+LANDCLASS_FILENAME = 'landclass.json'
+
+# R2 Storage
 R2_BUCKET_NAME = "grid-salvo-maps"

@@ -1,242 +1,110 @@
 """
-@file scripts/foundation/logic.py
-@stamp 2026-01-23T17:35:00+08:00
-@architectural-role Business Logic
-@description Generates the 'Level 0' Logic Map (Splat Map).
-             Updated to ensure only STRICT Forest regions (Green) trigger 
-             movement penalties, while Farmland (Yellow) remains traversable.
+@file scripts/config.py
+@stamp 2026-01-23T20:30:00+08:00
+@architectural-role Configuration
+@description Centralized engine-wide constants for theatre asset generation. 
+             Defines Visual Palette, NLCD Thresholds, Infrastructure Styles, AND Physical Analysis constants.
+             Serves as the Single Source of Truth for "What a map looks like" and "How terrain is interpreted".
 @core-principles
-  1. DATA DENSITY: Packs physical properties (Speed, Cover, Type) into RGB channels.
-  2. DEPTH BUFFERING: Uses Distance Transform on strict forest mask only.
-  3. TRAVERSABILITY: Farmland is visual-only in monolith, effectively 'open' in logic map.
-@api-declaration
-  - generate_logic_map(manifest: dict) -> str | None
+  1. SINGLE SOURCE OF TRUTH: Defines visuals and logic thresholds in one place to prevent drift.
+  2. GLOBAL CONSTANTS: Must NOT contain theatre-specific data.
+  3. STYLE & PHYSICS AUTHORITY: Dictates the "Sim-Cade" aesthetic and physical traversal rules.
 @contract
   assertions:
-    purity: mutates
+    purity: pure
     state_ownership: none
-    external_io: https_apis
+    external_io: none
 """
 
 import os
-import sys
 import numpy as np
-import cv2
-from PIL import Image, ImageDraw
 
-# Ensure pipeline imports
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# --- GLOBAL ENGINE CALIBRATION ---
+MAX_ENGINE_HEIGHT = 4000.0 
 
-import theatre_lib as lib
-import network
-import config
+# --- RESOLUTION STANDARDS ---
+TILE_SIZE = 256
+TEXTURE_SIZE = 2048 # Physics/Logic (2k)
+VISUAL_TEXTURE_SIZE = 4096 # Monolith (4k)
+SAT_ZOOM_LEVEL = 13
+ZOOM_LEVELS = [13, 14, 15, 16, 17]
 
-# --- CONSTANTS ---
-LOGIC_RES = config.TEXTURE_SIZE # 2048px
-METERS_PER_PIXEL = lib.THEATRE_SIZE_M / LOGIC_RES
+# --- TERRAIN ANALYSIS CONFIG (New) ---
+# Defines the physical interpretation of the Z18 heightmap data.
+TERRAIN_ANALYSIS = {
+    'METERS_PER_PIXEL_Z18': 0.6, # The resolution we request from USGS
+    'DITCH_THRESHOLD': 0.8,      # Meters depth to qualify as a ditch (Cover)
+    'RIDGE_THRESHOLD': 1.2,      # Meters height to qualify as a berm/hedgerow (Cover)
+    'KERNEL_SIZE': 9             # Convolution kernel size for high-pass filtering
+}
 
-# Forest Depth Thresholds
-DEPTH_EDGE_M = 50.0   # 0-50m
-DEPTH_DEEP_M = 250.0  # 50-250m
+# --- VISUAL PALETTE (A3 Spec) ---
+# The "Sim-Cade" Aesthetic
+PALETTE = {
+    'PAPER_TAN':      (224, 216, 200), # #E0D8C8 - Base Ground
+    'TACTICAL_GREEN': (70, 100, 70),   # #466446 - Forest
+    'FARMLAND_GOLD':  (210, 195, 140), # #D2C38C - Agriculture
+    'URBAN_GREY':     (140, 140, 150), # #8C8C96 - Urban
+    'WATER_BLUE':     (141, 168, 196), # #8DA8C4 - Water
+    'ROAD_GREY':      (80, 80, 80),    # #505050 - Roads
+    'INK_BLACK':      (0, 0, 0),       # Ditches/Lines
+}
 
-def generate_logic_map(manifest):
-    """
-    Downloads OSM data and rasterizes the strategic logic map.
-    If 'use_usgs_landcover' is True, uses the NLCD raster for vegetation logic.
-    """
-    tid = manifest['id']
-    base_dir = manifest['base_path']
-    origin = manifest['origin']
-    
-    use_landcover = manifest.get('use_usgs_landcover', False)
-    
-    lib.logger.info("📡 Generating Strategic Logic Map...")
-    if use_landcover:
-        lib.logger.info("   🇺🇸 NLCD Mode: Using Raster Land Cover for vegetation physics.")
-    
-    lib.logger.info(f"   📏 Resolution: {LOGIC_RES}px (~{METERS_PER_PIXEL:.1f}m/px)")
-    
-    # 1. Calculate Bounds
-    s, w, n, e = lib.get_latlon_bbox(origin['lat'], origin['lon'])
-    
-    # 2. OSM Query
-    forest_ql = ""
-    if not use_landcover:
-        forest_ql = f"""
-        way["natural"~"wood|scrub"]({s},{w},{n},{e});
-        way["landuse"~"forest|orchard"]({s},{w},{n},{e});
-        relation["natural"~"wood|scrub"]({s},{w},{n},{e});
-        relation["landuse"~"forest"]({s},{w},{n},{e});
-        """
+# --- NLCD CLASSIFICATION THRESHOLDS (OpenCV HSV) ---
+# Used to segment the WMS imagery into logical layers.
+# OpenCV H: 0-179, S: 0-255, V: 0-255
+NLCD_THRESHOLDS = {
+    'FOREST': {
+        # Strict Green (Excludes yellow pasture)
+        'LOWER': np.array([60, 20, 20]),
+        'UPPER': np.array([140, 255, 255])
+    },
+    'FARMLAND': {
+        # Yellow/Orange/Lime
+        'LOWER': np.array([15, 20, 20]),
+        'UPPER': np.array([55, 255, 255])
+    },
+    'URBAN': {
+        # Red/Pink/Purple (Two ranges due to Hue wrapping)
+        'LOWER_A': np.array([0, 10, 20]),
+        'UPPER_A': np.array([10, 255, 255]),
+        'LOWER_B': np.array([150, 10, 20]),
+        'UPPER_B': np.array([179, 255, 255])
+    }
+}
 
-    query = f"""[out:json][timeout:180];(
-      way["highway"~"motorway|trunk|primary|secondary|tertiary|residential|track|service"]({s},{w},{n},{e});
-      way["waterway"~"river|stream|canal"]({s},{w},{n},{e});
-      way["natural"~"water|coastline"]({s},{w},{n},{e});
-      way["building"]({s},{w},{n},{e});
-      relation["natural"~"water"]({s},{w},{n},{e});
-      {forest_ql}
-    );(._;>;);out body;"""
-    
-    try:
-        osm = network.query_overpass(query)
-    except Exception as err:
-        lib.logger.error(f"   ❌ Logic Map failed during OSM query: {err}")
-        return None
+# --- INFRASTRUCTURE STYLES (Visuals) ---
+# Widths are in pixels relative to 4096px global map.
+VISUAL_STYLES = {
+    'water': {
+        'river':   {'width': 4, 'color': PALETTE['WATER_BLUE']},
+        'canal':   {'width': 2, 'color': PALETTE['WATER_BLUE']},
+        'stream':  {'width': 1, 'color': PALETTE['WATER_BLUE']},
+        'default': {'width': 1, 'color': PALETTE['WATER_BLUE']}
+    },
+    'road': {
+        'motorway':    {'width': 6, 'color': PALETTE['ROAD_GREY']},
+        'trunk':       {'width': 6, 'color': PALETTE['ROAD_GREY']},
+        'primary':     {'width': 5, 'color': PALETTE['ROAD_GREY']},
+        'secondary':   {'width': 5, 'color': PALETTE['ROAD_GREY']},
+        'tertiary':    {'width': 3, 'color': PALETTE['ROAD_GREY']},
+        'residential': {'width': 3, 'color': PALETTE['ROAD_GREY']},
+        'track':       {'width': 2, 'color': PALETTE['ROAD_GREY']},
+        'service':     {'width': 2, 'color': PALETTE['ROAD_GREY']},
+        'default':     {'width': 2, 'color': PALETTE['ROAD_GREY']}
+    }
+}
 
-    # 3. Project Nodes
-    node_map = {}
-    for el in osm['elements']:
-        if el['type'] == 'node':
-            gx, gz = lib.project_to_game(el['lat'], el['lon'], origin['lat'], origin['lon'])
-            node_map[el['id']] = lib.world_to_pixel(gx, gz, LOGIC_RES)
+# --- PATH & NAMESPACE PROTOCOLS ---
+PROJECT_ROOT = os.getcwd()
+THEATRE_ASSETS_ROOT = "public/assets/theatres"
+MANIFEST_FILENAME = 'manifest.json'
+HEIGHT_FILENAME = 'heightmap.bin'
+LOGIC_FILENAME = 'data.png'
+SAT_FILENAME = 'monolith.jpg' # Legacy fallback name, usually png now
+TOPO_FILENAME = 'topo-monolith.jpg'
+VECTORS_FILENAME = 'vectors.json'
+LANDCLASS_FILENAME = 'landclass.json'
 
-    # 4. Parse Relations
-    way_inheritance = {}
-    for el in osm['elements']:
-        if el['type'] == 'relation' and 'members' in el:
-            tags = el.get('tags', {})
-            for member in el['members']:
-                if member['type'] == 'way':
-                    way_inheritance[member['ref']] = tags
-
-    # 5. Segregate Elements
-    water_polys = []
-    water_lines = []
-    forest_polys = []
-    building_polys = []
-    road_lines = []
-    
-    for el in osm['elements']:
-        if el['type'] != 'way' or 'nodes' not in el: continue
-        
-        pts = [node_map[nid] for nid in el['nodes'] if nid in node_map]
-        if len(pts) < 2: continue
-        
-        tags = el.get('tags', {})
-        inherited = way_inheritance.get(el['id'], {})
-        
-        def has_tag(key, values):
-            val1 = tags.get(key)
-            val2 = inherited.get(key)
-            return (val1 in values) or (val2 in values)
-
-        if has_tag('natural', ['water', 'coastline']) or has_tag('waterway', ['riverbank']):
-            water_polys.append(pts)
-        elif has_tag('waterway', ['river', 'stream', 'canal']):
-            width = 3 if has_tag('waterway', ['river']) else 1
-            water_lines.append((pts, width))
-        elif 'building' in tags:
-            building_polys.append(pts)
-        elif 'highway' in tags:
-            road_lines.append((pts, tags['highway']))
-        elif not use_landcover:
-            if (has_tag('natural', ['wood', 'scrub']) or 
-                has_tag('landuse', ['forest', 'orchard'])):
-                forest_polys.append(pts)
-
-    # 6. Generate Forest Depth Layer
-    base_r = np.full((LOGIC_RES, LOGIC_RES), 128, dtype=np.uint8)
-    base_g = np.zeros((LOGIC_RES, LOGIC_RES), dtype=np.uint8)
-    base_b = np.zeros((LOGIC_RES, LOGIC_RES), dtype=np.uint8)
-    
-    forest_mask_arr = None
-
-    # --- VEGETATION MASK GENERATION ---
-    if use_landcover:
-        # A. Raster Path (NLCD)
-        nlcd_path = os.path.join(base_dir, "landcover_global.png")
-        if os.path.exists(nlcd_path):
-            try:
-                lib.logger.info("   🌲 Processing NLCD Raster for physics...")
-                with Image.open(nlcd_path) as img:
-                    img = img.convert('RGB').resize((LOGIC_RES, LOGIC_RES))
-                    data = np.array(img)
-                    
-                    # Convert RGB to HSV
-                    hsv = cv2.cvtColor(data, cv2.COLOR_RGB2HSV)
-                    
-                    # STRICT FOREST FILTER (H: 60-140)
-                    # This purposefully excludes Farmland (H: 15-55) so units can drive there.
-                    lower_forest = np.array([60, 20, 20])
-                    upper_forest = np.array([140, 255, 255])
-                    
-                    forest_mask_arr = cv2.inRange(hsv, lower_forest, upper_forest)
-                    forest_mask_arr = (forest_mask_arr > 0).astype(np.uint8)
-                    
-            except Exception as e:
-                lib.logger.error(f"   ⚠️ Failed to process NLCD logic: {e}")
-    else:
-        # B. Vector Path (OSM)
-        if forest_polys:
-            forest_mask = Image.new('L', (LOGIC_RES, LOGIC_RES), 0)
-            mask_draw = ImageDraw.Draw(forest_mask)
-            for pts in forest_polys:
-                if len(pts) >= 3:
-                    mask_draw.polygon(pts, fill=1)
-            forest_mask_arr = np.array(forest_mask)
-
-    # --- DEPTH GRADIENT CALCULATION ---
-    if forest_mask_arr is not None:
-        dist_px = cv2.distanceTransform(forest_mask_arr, cv2.DIST_L2, 5)
-        dist_m = dist_px * METERS_PER_PIXEL
-        
-        is_forest = forest_mask_arr == 1
-        
-        base_g[is_forest] = 255
-        
-        r_forest = base_r.copy()
-        r_forest[is_forest & (dist_m <= DEPTH_EDGE_M)] = 100
-        r_forest[is_forest & (dist_m > DEPTH_EDGE_M) & (dist_m <= DEPTH_DEEP_M)] = 40
-        r_forest[is_forest & (dist_m > DEPTH_DEEP_M)] = 0
-        
-        base_r = r_forest
-
-    # Combine back to PIL Image
-    rgb = np.dstack((base_r, base_g, base_b))
-    img = Image.fromarray(rgb, mode='RGB')
-    draw = ImageDraw.Draw(img)
-
-    # 7. Rasterize Remaining Layers
-    for pts in water_polys:
-        if len(pts) >= 3:
-            draw.polygon(pts, fill=(0, 0, 255))
-    
-    for pts, width in water_lines:
-        draw.line(pts, fill=(0, 0, 255), width=width)
-
-    for pts in building_polys:
-        if len(pts) >= 3:
-            draw.polygon(pts, fill=(0, 0, 200))
-
-    for pts, hw_type in road_lines:
-        width = 2
-        col = (128, 0, 0)
-        
-        if hw_type in ['motorway', 'trunk']: 
-            col = (255, 0, 0); width = 6
-        elif hw_type in ['primary', 'secondary']: 
-            col = (200, 0, 0); width = 5
-        elif hw_type in ['tertiary', 'residential']: 
-            col = (180, 0, 0); width = 3
-        elif hw_type == 'track':
-            col = (100, 0, 0); width = 2
-            
-        draw.line(pts, fill=col, width=width)
-
-    # 8. Ocean Override
-    override_path = os.path.join(base_dir, "ocean_override.png")
-    if os.path.exists(override_path):
-        lib.logger.info("   🌊 Applying Ocean Override mask...")
-        try:
-            mask = Image.open(override_path).convert('L').resize((LOGIC_RES, LOGIC_RES))
-            water_fill = Image.new('RGB', (LOGIC_RES, LOGIC_RES), (0, 0, 255))
-            img = Image.composite(img, water_fill, mask)
-        except Exception as e:
-            lib.logger.warning(f"   ⚠️ Failed to apply ocean override: {e}")
-
-    output_path = os.path.join(base_dir, "data.png")
-    img.save(output_path)
-    
-    lib.logger.info(f"   ✅ Logic Map ready: {output_path}")
-    return output_path
+# R2 Storage
+R2_BUCKET_NAME = "grid-salvo-maps"

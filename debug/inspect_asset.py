@@ -1,9 +1,10 @@
 """
 @file scripts/debug/inspect_asset.py
-@stamp 2025-12-30T15:00:00+08:00
+@stamp 2026-01-23T19:25:00+08:00
 @architectural-role Tooling (Debug)
 @description A CLI tool to 'crack open' the binary asset formats (GSALPAK, GSALVPAK, GSALHMAP).
              Lists the Table of Contents, extracts sub-files, and prints header stats.
+             Updated to support GSALPAK (Composite Bundles) with Type-based indexing.
 @core-principles
   1. OBSERVABILITY: Makes opaque binary blobs human-readable.
   2. A13 COMPLIANCE: Implements the 'Inspector' requirement defined in the spec.
@@ -31,14 +32,68 @@ MAGIC_MAP = {
     b'GSALIDX_': 'Building Index',
     b'GSALRUBL': 'Rubble Manifest',
     b'GSALHMAP': 'Heightmap',
-    b'GSALPAK\x00': 'Satellite Bundle',
+    b'GSALPAK\x00': 'Satellite Bundle (Composite)',
     b'GSALVPAK': 'Vector Bundle'
 }
+
+# Type Map for Composite Bundles (A10)
+TYPE_MAP = {
+    0: ('VIS_16', '.webp'),
+    1: ('VIS_18', '.webp'),
+    2: ('HGT_16', '.bin'),
+    3: ('VEC_BIN', '.vpak')
+}
+
+# GSALPAK Index Entry Stride (32 bytes)
+# type(B), lx(B), ly(B), res(B), offset(I), length(I), pad(20x)
+PAK_ENTRY_FMT = '<BBBBI I 20x'
+PAK_ENTRY_SIZE = 32
 
 # GSALVPAK Index Entry Stride (48 bytes)
 # name(32s), offset(I), length(I), res(8x)
 VPAK_ENTRY_FMT = '<32sII8x'
 VPAK_ENTRY_SIZE = 48
+
+def inspect_pak(f, header, extract_dir=None):
+    """Inspects a Composite Bundle (GSALPAK)."""
+    count = header[3]
+    print(f"   📦 Composite Bundle containing {count} items.")
+    print(f"   {'Type':<15} {'Grid':<10} {'Offset':<10} {'Size (KB)':<10}")
+    print("-" * 60)
+    
+    # Read Index Table
+    f.seek(32)
+    
+    for _ in range(count):
+        entry_data = f.read(PAK_ENTRY_SIZE)
+        if len(entry_data) < PAK_ENTRY_SIZE:
+            print("   ❌ Error: Unexpected EOF in Index.")
+            break
+            
+        t_id, lx, ly, _, offset, length = struct.unpack(PAK_ENTRY_FMT, entry_data)
+        
+        type_info = TYPE_MAP.get(t_id, (f"Unknown({t_id})", ".dat"))
+        type_name = type_info[0]
+        ext = type_info[1]
+        
+        grid_str = f"{lx},{ly}" if t_id == 1 else "-"
+        print(f"   {type_name:<15} {grid_str:<10} {offset:<10} {length/1024:.2f}")
+        
+        if extract_dir:
+            current_pos = f.tell()
+            f.seek(offset)
+            payload = f.read(length)
+            
+            # Construct meaningful filename
+            # e.g. type_0_vis.webp or type_3_vec.vpak
+            fname = f"type_{t_id}_{type_name.lower()}{ext}"
+            out_path = os.path.join(extract_dir, fname)
+            
+            with open(out_path, 'wb') as out_f:
+                out_f.write(payload)
+            print(f"      -> Extracted {fname}")
+            
+            f.seek(current_pos)
 
 def inspect_vpak(f, header, extract_dir=None):
     """Inspects a Vector Bundle (GSALVPAK)."""
@@ -110,7 +165,10 @@ def inspect_file(path, extract=False):
 
             if magic == b'GSALVPAK':
                 inspect_vpak(f, header, extract_dir)
-            # Add other handlers here (GSALPAK, etc)
+            elif magic == b'GSALPAK\x00':
+                inspect_pak(f, header, extract_dir)
+            else:
+                print("   ℹ️  No detailed inspector for this type.")
             
     except Exception as e:
         print(f"❌ Error reading file: {e}")

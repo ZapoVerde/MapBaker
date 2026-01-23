@@ -1,15 +1,15 @@
 """
 @file scripts/bake_assets.py
-@stamp 2026-01-23T13:30:00+08:00
+@stamp 2026-01-23T19:00:00+08:00
 @architectural-role Master Orchestrator
 @description The Command Line Interface for the Asset Pipeline.
              Coordinating Phase 2 (Foundation), Phase 3 (Transient Analysis), 
              and Phase 4 (Bundling) to produce the final runtime assets.
-             Updated to support Spatial Indexing and processing of Micro-Cover (Vegetation).
+             Updated to support Composite Bundling (Visuals + Physics + Vectors).
 @core-principles
-  1. SECTOR MATRIX: Processes the theatre in 'Z16 Grid' chunks defined by theatre_lib.
-  2. SPATIAL BINNING: Pre-sorts vectors (Buildings, Roads, Vegetation) into grid tiles.
-  3. SPARSE OPTIMIZATION: Only generates bundles for tiles containing content.
+  1. COMPOSITE PIPELINE: Generates Visuals (WebP), Physics (Bin), and Vectors (VPAK) per tile.
+  2. DATA FUSION: Injects Global NLCD data into local tile rendering for continuity.
+  3. SPEC COMPLIANCE: Produces GSALPAK bundles matching Spec A10.
 @api-declaration
   - main()
 @contract
@@ -25,18 +25,18 @@ import argparse
 import shutil
 import logging
 import math
+import numpy as np
+from PIL import Image
 
 # Ensure local libs are importable
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 import theatre_lib as lib
 import fetch_foundation
-from baking import validator, analysis, geometry, rubble, packer, bundler, fetcher
+from baking import validator, analysis, geometry, rubble, packer, bundler, fetcher, visuals
 
 def world_to_grid(val, half_size, tile_size):
     """Converts a world meter coordinate to a 0-based grid index."""
-    # World: -Half to +Half. Grid: 0 to 83.
-    # index = floor((val + half) / size)
     return int(math.floor((val + half_size) / tile_size))
 
 def spatial_index_vectors(vectors, grid_divisions, theatre_size):
@@ -113,12 +113,20 @@ def run_pipeline(args):
     theatre_size = lib.THEATRE_SIZE_M
     grid_index = spatial_index_vectors(raw_vectors, grid_size, theatre_size)
 
-    # 6. Determine Workload
+    # 6. Load Global NLCD (For Visual Baking)
+    nlcd_path = os.path.join(manifest['base_path'], "landcover_global.png")
+    nlcd_img = None
+    if os.path.exists(nlcd_path):
+        lib.logger.info("   🎨 Loading Global NLCD for tile texturing...")
+        nlcd_img = Image.open(nlcd_path).convert('RGB')
+    else:
+        lib.logger.warning("   ⚠️ Global NLCD missing. Tiles will lack vegetation color.")
+
+    # 7. Determine Workload
     work_queue = []
     
     if args.sector == 'center':
         center = grid_size // 2
-        # Expand slightly to ensure we hit something
         rng = range(center - 2, center + 2)
         for y in rng:
             for x in rng:
@@ -139,7 +147,7 @@ def run_pipeline(args):
             lib.logger.error("Invalid sector format.")
             return
 
-    # 7. Execute Loop
+    # 8. Execute Loop
     base_dir = manifest['base_path']
     bundle_dir = os.path.join(base_dir, "bundles", "composite", "16")
     os.makedirs(bundle_dir, exist_ok=True)
@@ -154,63 +162,92 @@ def run_pipeline(args):
         # Check Spatial Index for Content
         tile_vectors = grid_index.get((tx, ty))
         
-        # Sparse Optimization: Only build if we have data
+        # Sparse Optimization: Only build if we have data OR explicit override
+        # Note: If we had a heightmap fetch, we'd check that too.
         has_content = tile_vectors is not None and (
             len(tile_vectors['buildings']) > 0 or 
             len(tile_vectors['roads']) > 0 or
             len(tile_vectors['vegetation']) > 0
         )
         
-        if not has_content:
+        if not has_content and not args.force:
             skipped_count += 1
             continue
 
-        # Incremental Skip (File exists check)
+        # Incremental Skip
         if not args.force and os.path.exists(pak_path):
             if args.validate_existing:
-                if validator.validate_binary_header(pak_path, b'GSALVPAK'):
+                if validator.validate_binary_header(pak_path, b'GSALPAK'): # Note: GSALPAK for composite
                     continue
             else:
                 continue
 
-        lib.logger.info(f"   ⚙️  Processing Tile [{tile_id}] (B:{len(tile_vectors['buildings'])}, V:{len(tile_vectors['vegetation'])})...")
+        lib.logger.info(f"   ⚙️  Processing Tile [{tile_id}]...")
         
-        # A. Calculate Bounds
-        bounds = lib.get_z16_tile_bounds(tx, ty) 
-        
-        # B. Transient Analysis (Phase 3) - Placeholder for future use
-        # _hm_z18 = analysis.fetch_transient_sector(manifest, bounds)
-        
-        # C. Geometry Processing (Phase 3)
+        # A. Setup Temp Directory
         temp_tile_dir = os.path.join(base_dir, "temp", tile_id)
         if os.path.exists(temp_tile_dir): shutil.rmtree(temp_tile_dir)
         os.makedirs(temp_tile_dir, exist_ok=True)
         
-        # Clip & Mesh
-        # Updated to pass vegetation list
+        # B. Geometry Processing (Vectors)
+        # Handle empty vector case if tile is purely terrain but forced
+        if tile_vectors is None:
+            tile_vectors = {'buildings': [], 'roads': [], 'vegetation': []}
+
+        bounds = lib.get_z16_tile_bounds(tx, ty) 
+        
         v_buf, idx_meta = geometry.process_tile(
             tile_vectors['buildings'], 
             tile_vectors['vegetation'], 
             bounds
         )
         
-        # D. Asset Generation (Phase 4)
-        # Always write the bins if we decided to bundle this sector
         packer.write_buildings_bin(os.path.join(temp_tile_dir, "buildings.bin"), v_buf)
-        
-        # Rubble generation uses the index_meta which now includes both buildings and vegetation
         r_buf = rubble.generate_rubble(idx_meta)
         packer.write_rubble_bin(os.path.join(temp_tile_dir, "rubble.bin"), r_buf)
-        
         packer.write_index_bin(os.path.join(temp_tile_dir, "building_index.bin"), idx_meta)
         
-        # E. Bundle
-        success = bundler.pack_vector_bundle(temp_tile_dir, pak_path)
+        # C. Visual Baking (NLCD + Vectors)
+        # Use existing vectors + NLCD global to paint
+        
+        # Optional: Fetch Z18 Height for sharp hillshade
+        # To avoid massive slowdowns, we skip this unless needed, or mock it with None
+        # _hm_z18 = analysis.fetch_transient_sector(manifest, bounds) 
+        _hm_z18 = None 
+        
+        visual_img = visuals.render_tile(
+            bounds, 
+            _hm_z18, 
+            tile_vectors, 
+            nlcd_img, 
+            (manifest['bounds']['minX'], manifest['bounds']['minZ'], manifest['bounds']['maxX'], manifest['bounds']['maxZ'])
+        )
+        
+        visual_path = os.path.join(temp_tile_dir, "visual.webp")
+        visual_img.save(visual_path, quality=85)
+        
+        # D. Physics Heightmap (Z16)
+        # Create a compliant 513x513 Uint16 array (Flat for now, matching global fallback)
+        # In full production, this would be downsampled from _hm_z18
+        height_path = os.path.join(temp_tile_dir, "heightmap.bin")
+        dummy_height = np.zeros((513, 513), dtype=np.uint16)
+        # Ideally, we should sample the global heightmap here to match Z12 fallback
+        # For now, 0 is safe as buildings are grounded relative to it.
+        with open(height_path, 'wb') as f:
+            f.write(dummy_height.tobytes())
+
+        # E. Composite Bundle
+        success = bundler.pack_composite_bundle(
+            temp_tile_dir,
+            visual_path,
+            height_path,
+            pak_path
+        )
         
         if success:
             lib.logger.info(f"      📦 Bundled: {os.path.basename(pak_path)}")
             processed_count += 1
-            if not validator.validate_binary_header(pak_path, b'GSALVPAK'):
+            if not validator.validate_binary_header(pak_path, b'GSALPAK'):
                 lib.logger.error(f"      ❌ CORRUPT BUNDLE: {pak_path}")
                 os.remove(pak_path)
         
@@ -218,7 +255,7 @@ def run_pipeline(args):
         if not args.preserve_transient:
             shutil.rmtree(temp_tile_dir)
             
-    lib.logger.info(f"✨ Build Complete. Processed {processed_count} bundles. Skipped {skipped_count} empty sectors.")
+    lib.logger.info(f"✨ Build Complete. Processed {processed_count} bundles. Skipped {skipped_count}.")
 
 def main():
     parser = argparse.ArgumentParser(description="Grid Salvo Asset Pipeline (Phase 5)")

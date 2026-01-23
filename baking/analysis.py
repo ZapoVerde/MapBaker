@@ -1,15 +1,15 @@
 """
 @file scripts/baking/analysis.py
-@stamp 2025-12-29T17:15:00+08:00
+@stamp 2026-01-23T20:45:00+08:00
 @architectural-role Business Logic (Transient Factory)
 @description The 'Heavy Lifter' of the pipeline. 
-             1. Fetches high-resolution (Z18/0.6m) height data for specific sectors on-demand.
-             2. Performs computer vision analysis to detect micro-terrain (Ditches, Ridges).
+             1. Fetches high-resolution (Z18) height data using Config resolution.
+             2. Performs computer vision analysis to detect micro-terrain using Config thresholds.
              3. Generates the 'Transient' Float32 buffers used for baking Physics and Visuals.
 @core-principles
-  1. TRANSIENT DATA: The high-res arrays are massive. They are generated, processed, and discarded per sector.
-  2. JUST-IN-TIME: We do not download 100km of Lidar at once. We fetch small chunks as needed.
-  3. ANALYSIS OVER ART: This module produces DATA (masks, graphs), not pictures.
+  1. TRANSIENT DATA: High-res arrays are generated, processed, and discarded per sector.
+  2. CONFIG DRIVEN: Resolution and Detection thresholds are sourced from scripts/config.py.
+  3. JUST-IN-TIME: Fetches small chunks as needed to respect memory constraints.
 @api-declaration
   - fetch_transient_sector(manifest, bounds) -> numpy.ndarray
   - detect_micro_terrain(heightmap_z18) -> dict (masks)
@@ -32,15 +32,6 @@ import theatre_lib as lib
 import network
 import config
 
-# --- TUNING ---
-# Z18 Resolution: ~0.6m per pixel.
-# USGS Request: We ask for exactly this resolution to get 1:1 pixel mapping.
-METERS_PER_PIXEL_Z18 = 0.6 
-
-# Ditch Detection
-DITCH_THRESHOLD = 0.8  # Meters depth to qualify as a ditch
-RIDGE_THRESHOLD = 1.2  # Meters height to qualify as a berm/hedgerow
-
 def fetch_transient_sector(manifest, bounds):
     """
     Fetches a high-resolution (Z18) heightmap for a specific bounding box.
@@ -54,12 +45,10 @@ def fetch_transient_sector(manifest, bounds):
         numpy.ndarray: 2D Float32 array of elevation values.
     """
     origin = manifest['origin']
+    res_mpp = config.TERRAIN_ANALYSIS['METERS_PER_PIXEL_Z18']
     
     # 1. Convert Game Bounds -> Lat/Lon
     # We need to inverse project to get the bbox for USGS
-    # Game X = (Mx - Omx) * scale  ->  Mx = (GameX / scale) + Omx
-    # Game Z = -(My - Omy) * scale ->  My = Omy - (GameZ / scale)
-    
     cx, cy = lib.latlon_to_mercator(origin['lat'], origin['lon'])
     cos_lat = manifest['projection']['cosLat']
     
@@ -73,12 +62,11 @@ def fetch_transient_sector(manifest, bounds):
     max_mx, max_my = game_to_mercator(max_x, min_z)
     
     # 2. Calculate Dimensions
-    # We want Z18 resolution (0.6m)
     width_m = max_x - min_x
     height_m = max_z - min_z
     
-    px_w = int(width_m / METERS_PER_PIXEL_Z18)
-    px_h = int(height_m / METERS_PER_PIXEL_Z18)
+    px_w = int(width_m / res_mpp)
+    px_h = int(height_m / res_mpp)
     
     # 3. Fetch from USGS
     # We use the same Elevation endpoint as Foundation, but requesting specific bbox and higher res.
@@ -96,7 +84,6 @@ def fetch_transient_sector(manifest, bounds):
     
     lib.logger.info(f"   🤏 Fetching Transient Z18 Sector ({px_w}x{px_h} px)...")
     
-    # USE NEW NETWORK MODULE
     img = network.fetch_image(url, params)
     
     if img:
@@ -114,6 +101,7 @@ def fetch_transient_sector(manifest, bounds):
 def detect_micro_terrain(heightmap):
     """
     Analyzes a Z18 heightmap to find linear tactical features.
+    Uses thresholds defined in config.TERRAIN_ANALYSIS.
     
     Args:
         heightmap (numpy.ndarray): Float32 elevation array.
@@ -124,12 +112,13 @@ def detect_micro_terrain(heightmap):
             'ridges': numpy.ndarray (uint8 mask)
         }
     """
+    cfg = config.TERRAIN_ANALYSIS
+    
     # 1. High-Pass Filter (The "Relief" Extractor)
     # We smooth the terrain to get the "Macro" shape, then subtract it from original
     # to get the "Micro" details.
     
-    # Kernel size ~5 meters (at 0.6m/px -> ~9px)
-    kernel_size = 9
+    kernel_size = cfg['KERNEL_SIZE']
     blurred = cv2.GaussianBlur(heightmap, (kernel_size, kernel_size), 0)
     
     # Detail = Original - Macro
@@ -140,7 +129,7 @@ def detect_micro_terrain(heightmap):
     # 2. Ditch Detection (Negative Detail)
     # We look for linear depressions deeper than threshold
     ditch_mask = np.zeros_like(detail, dtype=np.uint8)
-    ditch_mask[detail < -DITCH_THRESHOLD] = 255
+    ditch_mask[detail < -cfg['DITCH_THRESHOLD']] = 255
     
     # Clean up noise (Morphological Opening)
     # Removes single pixel holes, keeps lines
@@ -150,7 +139,7 @@ def detect_micro_terrain(heightmap):
     # 3. Ridge Detection (Positive Detail)
     # We look for linear elevations
     ridge_mask = np.zeros_like(detail, dtype=np.uint8)
-    ridge_mask[detail > RIDGE_THRESHOLD] = 255
+    ridge_mask[detail > cfg['RIDGE_THRESHOLD']] = 255
     ridge_mask = cv2.morphologyEx(ridge_mask, cv2.MORPH_OPEN, kernel)
     
     return {
