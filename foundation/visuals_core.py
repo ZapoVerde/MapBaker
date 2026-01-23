@@ -1,17 +1,15 @@
 """
 @file scripts/foundation/visuals_core.py
-@stamp 2026-01-23T11:01:00+08:00
+@stamp 2026-01-23T13:00:00+08:00
 @architectural-role Business Logic (Orchestrator)
-@description The Master Visuals Controller. Replaces the legacy visuals.py.
-             Coordinates the pipeline:
-             1. Ingest (OSM via Network)
-             2. Topology Analysis (via visuals_topology)
-             3. Rendering (via visuals_renderer)
-             4. Reporting (JSON logs)
+@description The Master Visuals Controller. 
+             Updated to support the 'use_usgs_hydro' manifest flag.
+             When enabled, fetches Inland Water and Rivers from the USGS NHDPlus HR
+             dataset instead of OSM, ensuring superior topology for US theatres.
 @core-principles
-  1. SEPARATION OF CONCERNS: Math (Topology) is separate from Pixels (Renderer).
-  2. OBSERVABILITY: Saves 'topology_report.json' and 'topology_debug.png' for verification.
-  3. ROBUSTNESS: Handles projection logic centrally before passing data to sub-modules.
+  1. SOURCE FLEXIBILITY: dynamically selects between OSM and USGS based on manifest config.
+  2. QUERY OPTIMIZATION: modifying the Overpass QL to exclude water when using USGS.
+  3. INTEGRATION: seamless merging of NHD vectors into the existing render pipeline.
 @api-declaration
   - generate_visual_monolith(manifest: dict) -> str | None
 @contract
@@ -33,9 +31,60 @@ import network
 import config
 from foundation import visuals_topology as topo
 from foundation import visuals_renderer as render
+from foundation import fetch_usgs
 
 # --- CONSTANTS ---
 FINAL_SIZE = config.VISUAL_TEXTURE_SIZE # 4096px
+STAMP_BUFFER_M = 10000.0 # Keep lines 10km outside theatre bounds for robustness
+
+def load_macro_coastlines(manifest):
+    """
+    Attempts to load and stamp coastline vectors from a shared Macro-Region file.
+    Returns list of projected point lists [(gx, gz)...] or None if not used.
+    """
+    region = manifest.get('macro_region')
+    if not region:
+        return None
+        
+    path = os.path.join("public", "assets", "common", "vectors", f"{region}.geojson")
+    if not os.path.exists(path):
+        lib.logger.warning(f"   ⚠️  Macro region '{region}' defined but {path} not found.")
+        return None
+        
+    lib.logger.info(f"   🗺️  Stamping coastline from Mother Map: {region}")
+    
+    with open(path, 'r') as f:
+        geojson = json.load(f)
+        
+    origin = manifest['origin']
+    stamped_lines = []
+    
+    # Filter bounds (Theatre Size + Buffer)
+    half = lib.THEATRE_SIZE_M / 2.0 + STAMP_BUFFER_M
+    min_x, min_z = -half, -half
+    max_x, max_z = half, half
+    
+    count = 0
+    
+    for feature in geojson['features']:
+        coords = feature['geometry']['coordinates']
+        projected = []
+        in_bounds = False
+        
+        for lon, lat in coords:
+            gx, gz = lib.project_to_game(lat, lon, origin['lat'], origin['lon'])
+            projected.append((gx, gz))
+            
+            # Simple AABB check to see if this segment interacts with our theatre
+            if min_x <= gx <= max_x and min_z <= gz <= max_z:
+                in_bounds = True
+                
+        if in_bounds:
+            stamped_lines.append(projected)
+            count += 1
+            
+    lib.logger.info(f"      Stamped {count} segments from macro region.")
+    return stamped_lines
 
 def generate_visual_monolith(manifest):
     """
@@ -46,14 +95,37 @@ def generate_visual_monolith(manifest):
     origin = manifest['origin']
     
     lib.logger.info(f"🎨 Visual Pipeline Started for '{tid}'")
+    
+    use_usgs = manifest.get('use_usgs_hydro', False)
+    if use_usgs:
+        lib.logger.info("   🇺🇸 USGS Hydrography Enabled (NHDPlus HR)")
 
-    # --- STEP 1: INGEST ---
+    # --- STEP 0: MACRO STAMPING ---
+    macro_coastline = load_macro_coastlines(manifest)
+    use_osm_coast = (macro_coastline is None)
+
+    # --- STEP 1: INGEST (Local Detail) ---
     s, w, n, e = lib.get_latlon_bbox(origin['lat'], origin['lon'])
     
+    # Construct conditional QL parts
+    coastline_ql = 'way["natural"="coastline"]({s},{w},{n},{e});' if use_osm_coast else ''
+    
+    if not use_usgs:
+        # Standard OSM Water Query
+        water_ql = f"""
+        way["waterway"~"river|stream|canal"]({s},{w},{n},{e});
+        way["natural"="water"]["water"!="sea"]["water"!="ocean"]({s},{w},{n},{e});
+        relation["natural"="water"]["water"!="sea"]["water"!="ocean"]({s},{w},{n},{e});
+        relation["waterway"="riverbank"]({s},{w},{n},{e});
+        """
+    else:
+        # USGS handles water; OSM query skips it
+        water_ql = ""
+
     query = f"""[out:json][timeout:180];(
-      way["natural"="coastline"]({s},{w},{n},{e});
-      way["waterway"~"river|stream|canal"]({s},{w},{n},{e});
-      way["natural"~"water|wood|scrub"]({s},{w},{n},{e});
+      {coastline_ql}
+      {water_ql}
+      way["natural"~"wood|scrub"]({s},{w},{n},{e});
       way["landuse"~"forest|orchard"]({s},{w},{n},{e});
       way["highway"~"motorway|trunk|primary|secondary"]({s},{w},{n},{e});
     );(._;>;);out body;"""
@@ -64,58 +136,99 @@ def generate_visual_monolith(manifest):
         lib.logger.error(f"   ❌ OSM Query failed: {err}")
         return None
 
-    # --- STEP 2: PROJECTION (Lat/Lon -> Game Meters) ---
-    # We map Node ID -> (GameX, GameZ)
+    # --- STEP 2: PROJECTION ---
     node_map_meters = {}
-    
     for el in osm['elements']:
         if el['type'] == 'node':
             gx, gz = lib.project_to_game(el['lat'], el['lon'], origin['lat'], origin['lon'])
             node_map_meters[el['id']] = (gx, gz)
 
-    # Segregate Vectors (in Meters)
+    # Relation Inheritance
+    way_inheritance = {}
+    for el in osm['elements']:
+        if el['type'] == 'relation' and 'members' in el:
+            parent_tags = el.get('tags', {})
+            if parent_tags.get('natural') == 'water' or parent_tags.get('waterway') == 'riverbank':
+                for member in el['members']:
+                    if member['type'] == 'way':
+                        way_inheritance[member['ref']] = parent_tags
+
+    # Granular Vector Storage
     vectors_m = {
-        'coastline': [],
-        'water_inland': [],
+        'coastline': macro_coastline if macro_coastline else [],
+        'water_inland': [], 
+        'rivers': [],  # Width 4
+        'canals': [],  # Width 3
+        'streams': [], # Width 1 (The "Step Over" category)
         'forest': [],
         'roads': []
     }
     
+    # 2a. Parse OSM Data
     for el in osm['elements']:
         if el['type'] != 'way' or 'nodes' not in el: continue
         pts = [node_map_meters[nid] for nid in el['nodes'] if nid in node_map_meters]
         if len(pts) < 2: continue
-        tags = el.get('tags', {})
         
+        tags = el.get('tags', {}).copy()
+        if el['id'] in way_inheritance:
+            tags.update(way_inheritance[el['id']])
+        
+        # Coastline (If OSM)
         if tags.get('natural') == 'coastline':
-            vectors_m['coastline'].append(pts)
-        elif tags.get('natural') == 'water' or tags.get('waterway'):
-            vectors_m['water_inland'].append(pts)
-        elif tags.get('landuse') == 'forest' or tags.get('natural') == 'wood':
+            if use_osm_coast:
+                vectors_m['coastline'].append(pts)
+            continue 
+
+        # Inland Water (If OSM)
+        if not use_usgs:
+            if tags.get('waterway') == 'riverbank' or tags.get('natural') == 'water':
+                vectors_m['water_inland'].append(pts)
+            elif tags.get('waterway') == 'river':
+                 vectors_m['rivers'].append(pts)
+            elif tags.get('waterway') == 'canal':
+                 vectors_m['canals'].append(pts)
+            elif tags.get('waterway') == 'stream':
+                 vectors_m['streams'].append(pts)
+
+        # Land Features
+        if tags.get('landuse') == 'forest' or tags.get('natural') == 'wood':
             vectors_m['forest'].append(pts)
         elif 'highway' in tags:
             vectors_m['roads'].append(pts)
 
-    # --- STEP 3: TOPOLOGY ANALYSIS ---
+    # 2b. Fetch USGS NHD (If enabled)
+    if use_usgs:
+        usgs_vectors = fetch_usgs.fetch_nhd_waterways(manifest)
+        if usgs_vectors:
+            vectors_m['rivers'].extend(usgs_vectors.get('rivers', []))
+            vectors_m['water_inland'].extend(usgs_vectors.get('water_inland', []))
+            # Note: NHD doesn't distinguish canal/stream easily in geometry-only fetch.
+            # All flowlines go to 'rivers' for now.
+
+    # --- STEP 3: COASTLINE TOPOLOGY ---
     lib.logger.info("   🔧 Analyzing Coastline Topology...")
-    
-    # Analyze and Close Coastlines
-    # Input: Game Meters. Output: Game Meters.
-    closed_segments_m, report, debug_points = topo.close_coastlines(
+    coast_closures_m, coast_report, coast_debug_pts = topo.close_coastlines(
         manifest, 
         vectors_m['coastline'], 
         lib.THEATRE_SIZE_M
     )
     
-    # Save Report
-    report_path = os.path.join(base_dir, "topology_report.json")
-    with open(report_path, 'w') as f:
-        json.dump(report, f, indent=2)
-    lib.logger.info(f"      Report saved: {report_path}")
+    with open(os.path.join(base_dir, "topology_report.json"), 'w') as f:
+        json.dump(coast_report, f, indent=2)
 
-    # --- STEP 4: RASTER PREP (Meters -> Pixels) ---
-    # We need to convert vector geometry to pixels for the renderer
-    
+    # --- STEP 4: RIVER TOPOLOGY ---
+    lib.logger.info("   🔧 Analyzing River Topology...")
+    river_overrides = manifest.get('river_overrides', [])
+    # Combine rivers and canals for joint network processing
+    major_waterways = vectors_m['rivers'] + vectors_m['canals']
+    river_closures_m, river_debug_pts = topo.process_linear_topology(
+        major_waterways, 
+        river_overrides, 
+        lib.THEATRE_SIZE_M
+    )
+
+    # --- STEP 5: RASTER PREP ---
     def to_pixels(lines_m):
         lines_px = []
         for line in lines_m:
@@ -129,42 +242,56 @@ def generate_visual_monolith(manifest):
     layers_px = {
         'coastline': to_pixels(vectors_m['coastline']),
         'water_inland': to_pixels(vectors_m['water_inland']),
+        'rivers': to_pixels(vectors_m['rivers']),
+        'canals': to_pixels(vectors_m['canals']),
+        'streams': to_pixels(vectors_m['streams']),
         'forest': to_pixels(vectors_m['forest']),
         'roads': to_pixels(vectors_m['roads'])
     }
-    
-    closures_px = to_pixels(closed_segments_m)
+    coast_closures_px = to_pixels(coast_closures_m)
+    river_closures_px = to_pixels(river_closures_m)
 
-    # --- STEP 5: RENDERING ---
-    
-    # A. Debug Overlay (High Res 8K)
-    # Check config for label display preference (default False)
+    # --- STEP 6: RENDERING & DEBUG ---
     show_labels = manifest.get('debug_show_all_labels', False)
     
-    debug_path = os.path.join(base_dir, "topology_debug.png")
-    render.render_debug_overlay(
-        layers_px['coastline'], 
-        closures_px, 
-        debug_points, 
-        FINAL_SIZE, 
-        debug_path,
-        show_all_labels=show_labels
-    )
-    lib.logger.info(f"      Debug map saved: {debug_path}")
-    
-    # B. Flood Mask
+    # 6.1 Ocean Mask Generation (First, so it can be used as context)
     lib.logger.info("   🌊 Generating Ocean Mask...")
     mask = render.generate_flood_mask(
         manifest, 
         layers_px['coastline'], 
-        closures_px, 
+        coast_closures_px, 
         FINAL_SIZE
     )
+
+    # 6.2 Coastline Debug (With Ocean Context)
+    render.render_debug_overlay(
+        layers_px['coastline'], 
+        coast_closures_px, 
+        coast_debug_pts, 
+        FINAL_SIZE, 
+        os.path.join(base_dir, "topology_debug.png"),
+        show_all_labels=show_labels,
+        mask=mask
+    )
     
-    # C. Final Composite
+    # 6.3 River Debug (With Ocean Context)
+    render.render_debug_overlay(
+        layers_px['rivers'] + layers_px['canals'], 
+        river_closures_px, 
+        river_debug_pts, 
+        FINAL_SIZE, 
+        os.path.join(base_dir, "river_topology_debug.png"),
+        show_all_labels=show_labels,
+        line_color=render.C_RIVER_VEC, # Use Blue for Rivers
+        mask=mask
+    )
+    
+    # 6.4 Final Composition
     lib.logger.info("   🎨 Compositing Final Monolith...")
-    height_path = os.path.join(base_dir, "heightmap_global.bin")
+    # Add bridged segments to the active layers for final rendering
+    layers_px['rivers'].extend(river_closures_px)
     
+    height_path = os.path.join(base_dir, "heightmap_global.bin")
     out_path = render.composite_monolith(
         manifest,
         mask,

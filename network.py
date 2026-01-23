@@ -1,16 +1,17 @@
 """
 @file scripts/network.py
-@stamp 2025-12-29T17:40:00+08:00
+@stamp 2026-01-23T12:50:00+08:00
 @architectural-role Infrastructure Layer
 @description Dedicated networking client for the pipeline.
              Handles HTTP sessions, Retries, Caching, and specific API interactions
-             (Overpass/ArcGIS) to keep the core math library pure.
+             (Overpass, ArcGIS ImageServer, ArcGIS MapServer).
 @core-principles
   1. RESILIENCE: Automatic exponential backoff for all HTTP requests via urllib3.
   2. CACHING: Local file-based caching to prevent IP bans and speed up re-runs.
   3. OBSERVABILITY: Logs all IO operations to the central logger.
 @api-declaration
   - query_overpass(query_str, timeout, use_cache) -> dict
+  - query_arcgis_vectors(service_url, layer_id, bbox, timeout, use_cache) -> dict
   - fetch_image(url, params, timeout, use_cache) -> PIL.Image
 @contract
   assertions:
@@ -112,6 +113,60 @@ def query_overpass(query_str, timeout=180, use_cache=True):
             else:
                 logger.critical("❌ FATAL: All OSM mirrors exhausted.")
                 raise ConnectionError("Could not reach any functional OSM Overpass mirrors.")
+
+def query_arcgis_vectors(service_url, layer_id, bbox, timeout=60, use_cache=True):
+    """
+    Queries an ArcGIS MapServer Layer for GeoJSON features within a BBox.
+    
+    Args:
+        service_url (str): Base URL of the MapServer.
+        layer_id (int): ID of the layer to query.
+        bbox (tuple): (min_x, min_y, max_x, max_y) in the service's projection (usually 3857).
+        timeout (int): Request timeout.
+        use_cache (bool): Enable file caching.
+        
+    Returns:
+        dict: GeoJSON FeatureCollection.
+    """
+    # Construct endpoint
+    endpoint = f"{service_url}/{layer_id}/query"
+    bbox_str = f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}"
+    
+    params = {
+        'f': 'geojson',
+        'geometry': bbox_str,
+        'geometryType': 'esriGeometryEnvelope',
+        'inSR': '3857',      # Input BBox is in Mercator
+        'outSR': '3857',     # Output coordinates in Mercator
+        'spatialRel': 'esriSpatialRelIntersects',
+        'outFields': '*',
+        'returnGeometry': 'true'
+    }
+    
+    # Cache Key
+    cache_key = f"{endpoint}_{json.dumps(params, sort_keys=True)}"
+    cache_path = _get_cache_path(cache_key)
+
+    if use_cache and os.path.exists(cache_path):
+        logger.info(f"   📦 Using Cached ArcGIS Data (Layer {layer_id})")
+        with open(cache_path, 'r') as f:
+            return json.load(f)
+
+    session = get_session()
+    try:
+        r = session.get(endpoint, params=params, timeout=timeout)
+        r.raise_for_status()
+        data = r.json()
+        
+        if use_cache:
+            with open(cache_path, 'w') as f:
+                json.dump(data, f)
+        
+        return data
+        
+    except Exception as e:
+        logger.error(f"   ❌ ArcGIS Vector Query Failed: {e}")
+        return None
 
 def fetch_image(url, params, timeout=45, use_cache=True):
     """

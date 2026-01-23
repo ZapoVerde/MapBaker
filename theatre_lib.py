@@ -1,6 +1,6 @@
 """
 @file scripts/theatre_lib.py
-@stamp 2025-12-29T17:45:00+08:00
+@stamp 2026-01-23T092800+08:00
 @architectural-role Core Domain Library
 @description The Mathematical "Iron Core" of the pipeline.
              Responsible for Coordinate Systems (A11), Grid Definitions, Manifest Parsing,
@@ -154,6 +154,7 @@ def world_to_pixel(game_x, game_z, image_size, theatre_size=THEATRE_SIZE_M):
     """
     Transforms Game Coordinates (X, Z) to Texture UV/Pixel coordinates.
     A11 Spec: Top-Left Origin.
+    Clamping removed to allow overshooting vectors to run off the map for mask sealing.
     """
     half = theatre_size / 2.0
     
@@ -165,8 +166,10 @@ def world_to_pixel(game_x, game_z, image_size, theatre_size=THEATRE_SIZE_M):
     # Since Z increases South (Down), V increases with Z.
     v = (game_z + half) / theatre_size
     
-    px = int(max(0, min(1, u)) * (image_size - 1))
-    py = int(max(0, min(1, v)) * (image_size - 1))
+    # Calculate pixel indices without clamping. 
+    # PIL ImageDraw handles out-of-bounds line endpoints correctly.
+    px = int(u * (image_size - 1))
+    py = int(v * (image_size - 1))
     
     return (px, py)
 
