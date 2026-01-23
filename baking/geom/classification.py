@@ -1,23 +1,25 @@
 """
 @file scripts/baking/geom/classification.py
-@stamp 2025-12-24T22:45:00Z
+@stamp 2026-01-23T13:30:00+08:00
 @architectural-role Geometry Sub-System
 @description Decodes OSM tags into game-ready attributes.
              Responsible for mapping string-based tags (building=industrial)
-             to numeric Type IDs and parsing fuzzy height strings into meters.
+             to numeric Type IDs.
+             Updated to include TYPE_VEGETATION (5) for Micro-Cover.
 @core-principles
-1. DETERMINISTIC MAPPING: Explicitly maps known OSM values to Type IDs.
-2. ROBUST PARSING: Handles messy height strings (e.g., "12m", "3 stories").
-3. FALLBACKS: Provides sensible defaults for missing data.
+  1. DETERMINISTIC MAPPING: Explicitly maps known OSM values to Type IDs.
+  2. ROBUST PARSING: Handles messy height strings (e.g., "12m", "3 stories").
+  3. FALLBACKS: Provides sensible defaults for missing data.
 """
 
 # --- GAME ENGINE CONSTANTS ---
 # Must match A5 Spec and Shader definitions
-TYPE_RESIDENTIAL = 0  # Texture Atlas Row 0
-TYPE_INDUSTRIAL  = 1  # Texture Atlas Row 1
-TYPE_COMMERCIAL  = 2  # Texture Atlas Row 2
-TYPE_CIVIC       = 3  # Texture Atlas Row 3
+TYPE_RESIDENTIAL = 0  # Texture Atlas Row 0 (Brick/Siding)
+TYPE_INDUSTRIAL  = 1  # Texture Atlas Row 1 (Concrete/Corrugated)
+TYPE_COMMERCIAL  = 2  # Texture Atlas Row 2 (Glass/Storefront)
+TYPE_CIVIC       = 3  # Texture Atlas Row 3 (Stone/Marble)
 TYPE_TOWER       = 4  # Texture Atlas Row 4 (Glass/Highrise)
+TYPE_VEGETATION  = 5  # Texture Atlas Row 5 (Leaves/Hedge)
 
 # Heuristics
 DEFAULT_HEIGHT = 6.0
@@ -48,6 +50,9 @@ def get_building_attributes(tags):
         b_type = TYPE_CIVIC
     elif b_type_str in ['apartments', 'hotel', 'skyscraper', 'dormitory']:
         b_type = TYPE_TOWER
+
+    # Note: TYPE_VEGETATION is not assigned here. 
+    # It is assigned explicitly in geometry.py for features coming from the 'vegetation' vector stream.
 
     # 2. Determine Height
     height = DEFAULT_HEIGHT

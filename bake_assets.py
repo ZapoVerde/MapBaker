@@ -1,15 +1,15 @@
 """
 @file scripts/bake_assets.py
-@stamp 2025-12-30T14:40:00+08:00
+@stamp 2026-01-23T13:30:00+08:00
 @architectural-role Master Orchestrator
 @description The Command Line Interface for the Asset Pipeline.
              Coordinating Phase 2 (Foundation), Phase 3 (Transient Analysis), 
              and Phase 4 (Bundling) to produce the final runtime assets.
-             Includes Spatial Indexing for efficient Sparse Baking.
+             Updated to support Spatial Indexing and processing of Micro-Cover (Vegetation).
 @core-principles
   1. SECTOR MATRIX: Processes the theatre in 'Z16 Grid' chunks defined by theatre_lib.
-  2. SPATIAL BINNING: Pre-sorts vectors into grid tiles to avoid O(N^2) intersection checks.
-  3. SPARSE OPTIMIZATION: Only generates bundles for tiles containing Buildings OR Roads.
+  2. SPATIAL BINNING: Pre-sorts vectors (Buildings, Roads, Vegetation) into grid tiles.
+  3. SPARSE OPTIMIZATION: Only generates bundles for tiles containing content.
 @api-declaration
   - main()
 @contract
@@ -42,7 +42,7 @@ def world_to_grid(val, half_size, tile_size):
 def spatial_index_vectors(vectors, grid_divisions, theatre_size):
     """
     Bins vector objects into the Z16 grid.
-    Returns a dict: {(tx, ty): {'buildings': [], 'roads': []}}
+    Returns a dict: {(tx, ty): {'buildings': [], 'roads': [], 'vegetation': []}}
     """
     lib.logger.info("   🗂️  Building Spatial Index...")
     index = {}
@@ -69,15 +69,16 @@ def spatial_index_vectors(vectors, grid_divisions, theatre_size):
             for ty in range(min_ty, max_ty + 1):
                 for tx in range(min_tx, max_tx + 1):
                     if (tx, ty) not in index:
-                        index[(tx, ty)] = {'buildings': [], 'roads': []}
+                        index[(tx, ty)] = {'buildings': [], 'roads': [], 'vegetation': []}
                     index[(tx, ty)][key].append(item)
             count += 1
         return count
 
     b_count = add_items(vectors.get('buildings', []), 'buildings')
     r_count = add_items(vectors.get('roads', []), 'roads')
+    v_count = add_items(vectors.get('vegetation', []), 'vegetation')
     
-    lib.logger.info(f"      Mapped {b_count} buildings and {r_count} roads to grid.")
+    lib.logger.info(f"      Mapped {b_count} buildings, {v_count} veg, {r_count} roads to grid.")
     return index
 
 def run_pipeline(args):
@@ -152,11 +153,15 @@ def run_pipeline(args):
         
         # Check Spatial Index for Content
         tile_vectors = grid_index.get((tx, ty))
-        has_content = tile_vectors is not None and (len(tile_vectors['buildings']) > 0 or len(tile_vectors['roads']) > 0)
+        
+        # Sparse Optimization: Only build if we have data
+        has_content = tile_vectors is not None and (
+            len(tile_vectors['buildings']) > 0 or 
+            len(tile_vectors['roads']) > 0 or
+            len(tile_vectors['vegetation']) > 0
+        )
         
         if not has_content:
-            # Sparse Optimization: Do not generate empty bundles
-            # lib.logger.debug(f"      ∅  Empty sector {tile_id}. Skipping.")
             skipped_count += 1
             continue
 
@@ -168,12 +173,12 @@ def run_pipeline(args):
             else:
                 continue
 
-        lib.logger.info(f"   ⚙️  Processing Tile [{tile_id}] (B:{len(tile_vectors['buildings'])}, R:{len(tile_vectors['roads'])})...")
+        lib.logger.info(f"   ⚙️  Processing Tile [{tile_id}] (B:{len(tile_vectors['buildings'])}, V:{len(tile_vectors['vegetation'])})...")
         
         # A. Calculate Bounds
         bounds = lib.get_z16_tile_bounds(tx, ty) 
         
-        # B. Transient Analysis (Phase 3)
+        # B. Transient Analysis (Phase 3) - Placeholder for future use
         # _hm_z18 = analysis.fetch_transient_sector(manifest, bounds)
         
         # C. Geometry Processing (Phase 3)
@@ -181,14 +186,19 @@ def run_pipeline(args):
         if os.path.exists(temp_tile_dir): shutil.rmtree(temp_tile_dir)
         os.makedirs(temp_tile_dir, exist_ok=True)
         
-        # Clip & Mesh Buildings
-        # Even if 0 buildings, we might run this to produce empty valid binaries for the bundle
-        v_buf, idx_meta = geometry.process_tile(tile_vectors['buildings'], bounds)
+        # Clip & Mesh
+        # Updated to pass vegetation list
+        v_buf, idx_meta = geometry.process_tile(
+            tile_vectors['buildings'], 
+            tile_vectors['vegetation'], 
+            bounds
+        )
         
         # D. Asset Generation (Phase 4)
         # Always write the bins if we decided to bundle this sector
         packer.write_buildings_bin(os.path.join(temp_tile_dir, "buildings.bin"), v_buf)
         
+        # Rubble generation uses the index_meta which now includes both buildings and vegetation
         r_buf = rubble.generate_rubble(idx_meta)
         packer.write_rubble_bin(os.path.join(temp_tile_dir, "rubble.bin"), r_buf)
         

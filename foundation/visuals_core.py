@@ -1,15 +1,15 @@
 """
 @file scripts/foundation/visuals_core.py
-@stamp 2026-01-23T13:00:00+08:00
+@stamp 2026-01-23T15:20:00+08:00
 @architectural-role Business Logic (Orchestrator)
 @description The Master Visuals Controller. 
-             Updated to support the 'use_usgs_hydro' manifest flag.
-             When enabled, fetches Inland Water and Rivers from the USGS NHDPlus HR
-             dataset instead of OSM, ensuring superior topology for US theatres.
+             Updated to support USGS NLCD Land Cover.
+             - If 'use_usgs_landcover' is True: Fetches NLCD raster, suppresses OSM forests.
+             - If 'use_usgs_hydro' is True: Fetches NHD vectors, suppresses OSM water.
 @core-principles
-  1. SOURCE FLEXIBILITY: dynamically selects between OSM and USGS based on manifest config.
-  2. QUERY OPTIMIZATION: modifying the Overpass QL to exclude water when using USGS.
-  3. INTEGRATION: seamless merging of NHD vectors into the existing render pipeline.
+  1. SOURCE FLEXIBILITY: Toggles between OSM and USGS for both Hydro and Landcover.
+  2. RASTER INTEGRATION: Ingests NLCD data as a raster layer for the renderer.
+  3. PIPELINE CONSISTENCY: Saves intermediate assets (landcover_global.png) to disk.
 @api-declaration
   - generate_visual_monolith(manifest: dict) -> str | None
 @contract
@@ -32,6 +32,7 @@ import config
 from foundation import visuals_topology as topo
 from foundation import visuals_renderer as render
 from foundation import fetch_usgs
+from foundation import fetch_nlcd
 
 # --- CONSTANTS ---
 FINAL_SIZE = config.VISUAL_TEXTURE_SIZE # 4096px
@@ -96,9 +97,12 @@ def generate_visual_monolith(manifest):
     
     lib.logger.info(f"🎨 Visual Pipeline Started for '{tid}'")
     
-    use_usgs = manifest.get('use_usgs_hydro', False)
-    if use_usgs:
-        lib.logger.info("   🇺🇸 USGS Hydrography Enabled (NHDPlus HR)")
+    # Feature Flags
+    use_hydro = manifest.get('use_usgs_hydro', False)
+    use_landcover = manifest.get('use_usgs_landcover', False)
+    
+    if use_hydro: lib.logger.info("   🇺🇸 USGS Hydrography Enabled (NHDPlus HR)")
+    if use_landcover: lib.logger.info("   🇺🇸 USGS Land Cover Enabled (NLCD 2021)")
 
     # --- STEP 0: MACRO STAMPING ---
     macro_coastline = load_macro_coastlines(manifest)
@@ -107,26 +111,31 @@ def generate_visual_monolith(manifest):
     # --- STEP 1: INGEST (Local Detail) ---
     s, w, n, e = lib.get_latlon_bbox(origin['lat'], origin['lon'])
     
-    # Construct conditional QL parts
+    # Construct QL
     coastline_ql = 'way["natural"="coastline"]({s},{w},{n},{e});' if use_osm_coast else ''
     
-    if not use_usgs:
-        # Standard OSM Water Query
+    # Water Query (Skip if USGS)
+    water_ql = ""
+    if not use_hydro:
         water_ql = f"""
         way["waterway"~"river|stream|canal"]({s},{w},{n},{e});
         way["natural"="water"]["water"!="sea"]["water"!="ocean"]({s},{w},{n},{e});
         relation["natural"="water"]["water"!="sea"]["water"!="ocean"]({s},{w},{n},{e});
         relation["waterway"="riverbank"]({s},{w},{n},{e});
         """
-    else:
-        # USGS handles water; OSM query skips it
-        water_ql = ""
+        
+    # Forest Query (Skip if USGS NLCD)
+    forest_ql = ""
+    if not use_landcover:
+        forest_ql = f"""
+        way["natural"~"wood|scrub"]({s},{w},{n},{e});
+        way["landuse"~"forest|orchard"]({s},{w},{n},{e});
+        """
 
     query = f"""[out:json][timeout:180];(
       {coastline_ql}
       {water_ql}
-      way["natural"~"wood|scrub"]({s},{w},{n},{e});
-      way["landuse"~"forest|orchard"]({s},{w},{n},{e});
+      {forest_ql}
       way["highway"~"motorway|trunk|primary|secondary"]({s},{w},{n},{e});
     );(._;>;);out body;"""
     
@@ -157,9 +166,9 @@ def generate_visual_monolith(manifest):
     vectors_m = {
         'coastline': macro_coastline if macro_coastline else [],
         'water_inland': [], 
-        'rivers': [],  # Width 4
-        'canals': [],  # Width 3
-        'streams': [], # Width 1 (The "Step Over" category)
+        'rivers': [],
+        'canals': [],
+        'streams': [],
         'forest': [],
         'roads': []
     }
@@ -174,14 +183,14 @@ def generate_visual_monolith(manifest):
         if el['id'] in way_inheritance:
             tags.update(way_inheritance[el['id']])
         
-        # Coastline (If OSM)
+        # Coastline
         if tags.get('natural') == 'coastline':
             if use_osm_coast:
                 vectors_m['coastline'].append(pts)
             continue 
 
-        # Inland Water (If OSM)
-        if not use_usgs:
+        # Inland Water (OSM Fallback)
+        if not use_hydro:
             if tags.get('waterway') == 'riverbank' or tags.get('natural') == 'water':
                 vectors_m['water_inland'].append(pts)
             elif tags.get('waterway') == 'river':
@@ -191,20 +200,29 @@ def generate_visual_monolith(manifest):
             elif tags.get('waterway') == 'stream':
                  vectors_m['streams'].append(pts)
 
-        # Land Features
-        if tags.get('landuse') == 'forest' or tags.get('natural') == 'wood':
-            vectors_m['forest'].append(pts)
-        elif 'highway' in tags:
+        # Land Features (OSM Fallback)
+        if not use_landcover:
+            if tags.get('landuse') == 'forest' or tags.get('natural') == 'wood':
+                vectors_m['forest'].append(pts)
+                
+        # Roads (Always OSM)
+        if 'highway' in tags:
             vectors_m['roads'].append(pts)
 
-    # 2b. Fetch USGS NHD (If enabled)
-    if use_usgs:
+    # 2b. Fetch USGS NHD (Hydrography)
+    if use_hydro:
         usgs_vectors = fetch_usgs.fetch_nhd_waterways(manifest)
         if usgs_vectors:
             vectors_m['rivers'].extend(usgs_vectors.get('rivers', []))
             vectors_m['water_inland'].extend(usgs_vectors.get('water_inland', []))
-            # Note: NHD doesn't distinguish canal/stream easily in geometry-only fetch.
-            # All flowlines go to 'rivers' for now.
+
+    # 2c. Fetch USGS NLCD (Land Cover)
+    nlcd_path = None
+    if use_landcover:
+        nlcd_img = fetch_nlcd.fetch_landcover_image(manifest, FINAL_SIZE)
+        if nlcd_img:
+            nlcd_path = os.path.join(base_dir, "landcover_global.png")
+            nlcd_img.save(nlcd_path)
 
     # --- STEP 3: COASTLINE TOPOLOGY ---
     lib.logger.info("   🔧 Analyzing Coastline Topology...")
@@ -220,7 +238,6 @@ def generate_visual_monolith(manifest):
     # --- STEP 4: RIVER TOPOLOGY ---
     lib.logger.info("   🔧 Analyzing River Topology...")
     river_overrides = manifest.get('river_overrides', [])
-    # Combine rivers and canals for joint network processing
     major_waterways = vectors_m['rivers'] + vectors_m['canals']
     river_closures_m, river_debug_pts = topo.process_linear_topology(
         major_waterways, 
@@ -245,7 +262,7 @@ def generate_visual_monolith(manifest):
         'rivers': to_pixels(vectors_m['rivers']),
         'canals': to_pixels(vectors_m['canals']),
         'streams': to_pixels(vectors_m['streams']),
-        'forest': to_pixels(vectors_m['forest']),
+        'forest': to_pixels(vectors_m['forest']), # Empty if using NLCD
         'roads': to_pixels(vectors_m['roads'])
     }
     coast_closures_px = to_pixels(coast_closures_m)
@@ -254,7 +271,6 @@ def generate_visual_monolith(manifest):
     # --- STEP 6: RENDERING & DEBUG ---
     show_labels = manifest.get('debug_show_all_labels', False)
     
-    # 6.1 Ocean Mask Generation (First, so it can be used as context)
     lib.logger.info("   🌊 Generating Ocean Mask...")
     mask = render.generate_flood_mask(
         manifest, 
@@ -263,7 +279,7 @@ def generate_visual_monolith(manifest):
         FINAL_SIZE
     )
 
-    # 6.2 Coastline Debug (With Ocean Context)
+    # Debug Outputs
     render.render_debug_overlay(
         layers_px['coastline'], 
         coast_closures_px, 
@@ -274,7 +290,6 @@ def generate_visual_monolith(manifest):
         mask=mask
     )
     
-    # 6.3 River Debug (With Ocean Context)
     render.render_debug_overlay(
         layers_px['rivers'] + layers_px['canals'], 
         river_closures_px, 
@@ -282,22 +297,24 @@ def generate_visual_monolith(manifest):
         FINAL_SIZE, 
         os.path.join(base_dir, "river_topology_debug.png"),
         show_all_labels=show_labels,
-        line_color=render.C_RIVER_VEC, # Use Blue for Rivers
+        line_color=render.C_RIVER_VEC,
         mask=mask
     )
     
-    # 6.4 Final Composition
+    # Final Composition
     lib.logger.info("   🎨 Compositing Final Monolith...")
-    # Add bridged segments to the active layers for final rendering
     layers_px['rivers'].extend(river_closures_px)
     
     height_path = os.path.join(base_dir, "heightmap_global.bin")
+    
+    # Pass NLCD path to renderer
     out_path = render.composite_monolith(
         manifest,
         mask,
         layers_px,
         height_path,
-        FINAL_SIZE
+        FINAL_SIZE,
+        nlcd_path=nlcd_path
     )
     
     lib.logger.info(f"✅ Pipeline Complete. Monolith: {out_path}")

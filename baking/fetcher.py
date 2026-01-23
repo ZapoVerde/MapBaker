@@ -1,14 +1,16 @@
 """
 @file scripts/baking/fetcher.py
-@stamp 2025-12-30T14:30:00+08:00
+@stamp 2026-01-23T13:23:00+08:00
 @architectural-role Data Ingestion (Pipeline)
 @description Handles the acquisition of raw vector data from OpenStreetMap.
-             Fetches Buildings AND Roads to support sparse baking optimization.
-             Projects raw Lat/Lon nodes into the theatre's Game Space (AEQD).
+             Fetches Buildings, Roads, and now 'Micro-Cover' (Hedges, Tree Rows, Scrub)
+             to support Z18 tactical fidelity via physical geometry.
 @core-principles
   1. RAW INGESTION: Fetches data as-is from OSM.
   2. A11 COMPLIANCE: Uses theatre_lib to project directly to Game Space (Z=South).
   3. COMPREHENSIVE: Retrieves all vectors needed for collision and emptiness checks.
+@api-declaration
+  - fetch_vectors(manifest) -> dict
 @contract
   assertions:
     purity: stateful
@@ -26,7 +28,7 @@ import theatre_lib as lib
 import network
 
 # --- QUERY CONFIGURATION ---
-# Fetches buildings and highways.
+# Fetches buildings, highways, and tactical vegetation/barriers.
 # Timeout is generous (180s) to handle large theatres.
 OVERPASS_QUERY = """
 [out:json][timeout:180];
@@ -34,6 +36,8 @@ OVERPASS_QUERY = """
   way["building"]({s},{w},{n},{e});
   relation["building"]({s},{w},{n},{e});
   way["highway"~"motorway|trunk|primary|secondary|tertiary|residential|track|service"]({s},{w},{n},{e});
+  way["barrier"~"hedge|wall|fence"]({s},{w},{n},{e});
+  way["natural"~"tree_row|scrub"]({s},{w},{n},{e});
 );
 (._;>;);
 out body;
@@ -41,7 +45,7 @@ out body;
 
 def fetch_vectors(manifest):
     """
-    Retrieves all relevant vector footprints (Buildings, Roads) within the theatre bounds.
+    Retrieves all relevant vector footprints within the theatre bounds.
     
     Args:
         manifest (dict): The loaded theatre manifest containing bounds and projection data.
@@ -49,8 +53,9 @@ def fetch_vectors(manifest):
     Returns:
         dict: A dictionary containing lists of vector objects:
               {
-                  'buildings': [ { 'id': int, 'pts': [(x,z)...], 'tags': dict }, ... ],
-                  'roads':     [ { 'id': int, 'pts': [(x,z)...], 'tags': dict }, ... ]
+                  'buildings':  [ { 'id': int, 'pts': [(x,z)...], 'tags': dict }, ... ],
+                  'roads':      [ { 'id': int, 'pts': [(x,z)...], 'tags': dict }, ... ],
+                  'vegetation': [ { 'id': int, 'pts': [(x,z)...], 'tags': dict }, ... ]
               }
     """
     lib.logger.info(f"📡 Fetching Vector Data for '{manifest['name']}'...")
@@ -67,7 +72,7 @@ def fetch_vectors(manifest):
         response = network.query_overpass(query)
     except Exception as err:
         lib.logger.error(f"❌ Extraction Fault: {err}")
-        return {'buildings': [], 'roads': []}
+        return {'buildings': [], 'roads': [], 'vegetation': []}
 
     # 3. Process Nodes (Project to Game Space)
     origin_lat = origin['lat']
@@ -83,10 +88,11 @@ def fetch_vectors(manifest):
     # 4. Assemble Ways
     vectors = {
         'buildings': [],
-        'roads': []
+        'roads': [],
+        'vegetation': []
     }
     
-    stats = {'buildings': 0, 'roads': 0, 'skipped': 0}
+    stats = {'buildings': 0, 'roads': 0, 'vegetation': 0, 'skipped': 0}
     
     for el in response['elements']:
         if el['type'] == 'way' and 'nodes' in el:
@@ -106,8 +112,17 @@ def fetch_vectors(manifest):
                 
             tags = el.get('tags', {})
             
-            # Classify and Store
-            if 'building' in tags:
+            # Classification
+            is_building = 'building' in tags
+            is_road = 'highway' in tags
+            # Micro-Cover: Barriers and Linear Vegetation
+            is_veg = (
+                tags.get('barrier') in ['hedge', 'wall', 'fence'] or
+                tags.get('natural') in ['tree_row', 'scrub']
+            )
+
+            # Store based on type
+            if is_building:
                 if len(pts) >= 3:
                     # Ensure buildings are closed loops
                     if pts[0] != pts[-1]:
@@ -121,8 +136,18 @@ def fetch_vectors(manifest):
                     stats['buildings'] += 1
                 else:
                     stats['skipped'] += 1
+            
+            elif is_veg:
+                # Vegetation can be linear (rows) or closed (scrub areas)
+                # Geometry processing will handle inflation/extrusion later
+                vectors['vegetation'].append({
+                    'id': el['id'],
+                    'pts': pts,
+                    'tags': tags
+                })
+                stats['vegetation'] += 1
                     
-            elif 'highway' in tags:
+            elif is_road:
                 # Roads do not need to be closed
                 vectors['roads'].append({
                     'id': el['id'],
@@ -131,5 +156,5 @@ def fetch_vectors(manifest):
                 })
                 stats['roads'] += 1
 
-    lib.logger.info(f"   ✅ Retrieved {stats['buildings']} buildings, {stats['roads']} roads (Skipped {stats['skipped']}).")
+    lib.logger.info(f"   ✅ Retrieved {stats['buildings']} buildings, {stats['vegetation']} micro-cover, {stats['roads']} roads.")
     return vectors

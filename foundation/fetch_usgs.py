@@ -1,10 +1,11 @@
 """
 @file scripts/foundation/fetch_usgs.py
-@stamp 2026-01-23T12:55:00+08:00
+@stamp 2026-01-23T16:55:00+08:00
 @architectural-role Data Ingestion (USGS NHD)
 @description Fetches authoritative US waterway vectors (NHDPlus High Resolution)
              via the USGS ArcGIS REST API.
              Parses Flowlines (Streams) and Waterbodies (Lakes) into Game Space vectors.
+             Updated Layer IDs to match NHDPlus HR MapServer spec.
 @core-principles
   1. AUTHORITATIVE SOURCE: Prefers USGS NHD over OSM for US territories due to topological consistency.
   2. DIRECT PROJECTION: Transforms raw Mercator (EPSG:3857) coordinates directly to Game Space.
@@ -31,8 +32,10 @@ import network
 # USGS NHDPlus High Resolution MapServer
 NHD_URL = "https://hydro.nationalmap.gov/arcgis/rest/services/NHDPlus_HR/MapServer"
 
-# Layer IDs
-LAYER_FLOWLINE = 2   # NHDFlowline (Streams/Rivers)
+# Layer IDs (Corrected for NHDPlus HR)
+# 2 = NHDPoint (Springs/Wells) - Incorrect for streams
+# 3 = NetworkNHDFlowline (Connected Stream Network) - Correct
+LAYER_FLOWLINE = 3   
 LAYER_WATERBODY = 9  # NHDWaterbody (Lakes/Ponds/Wide Rivers)
 
 def fetch_nhd_waterways(manifest):
@@ -52,8 +55,6 @@ def fetch_nhd_waterways(manifest):
     origin = manifest['origin']
     
     # 1. Calculate BBox in Web Mercator (EPSG:3857)
-    # The USGS API expects coordinates in meters.
-    # We query a slightly larger area to ensure continuity at edges.
     bbox = lib.get_mercator_bbox(origin['lat'], origin['lon'], lib.THEATRE_SIZE_M)
     
     lib.logger.info(f"🦅 Fetching USGS NHD Vectors for '{manifest['name']}'...")
@@ -77,7 +78,7 @@ def fetch_nhd_waterways(manifest):
         return pts
 
     # --- Fetch Flowlines (Rivers/Streams) ---
-    lib.logger.info("   Dataset: NHDFlowline (Layer 2)")
+    lib.logger.info(f"   Dataset: NetworkNHDFlowline (Layer {LAYER_FLOWLINE})")
     flow_data = network.query_arcgis_vectors(NHD_URL, LAYER_FLOWLINE, bbox)
     
     if flow_data and 'features' in flow_data:
@@ -95,9 +96,11 @@ def fetch_nhd_waterways(manifest):
                     vectors_m['rivers'].append(pts)
                     count += 1
         lib.logger.info(f"      Parsed {count} flowline segments.")
+    else:
+        lib.logger.warning("      No flowline data returned.")
 
     # --- Fetch Waterbodies (Lakes/Ponds) ---
-    lib.logger.info("   Dataset: NHDWaterbody (Layer 9)")
+    lib.logger.info(f"   Dataset: NHDWaterbody (Layer {LAYER_WATERBODY})")
     body_data = network.query_arcgis_vectors(NHD_URL, LAYER_WATERBODY, bbox)
     
     if body_data and 'features' in body_data:
@@ -114,8 +117,7 @@ def fetch_nhd_waterways(manifest):
             
             for rings in polys:
                 # GeoJSON Polygons are list of rings.
-                # Ring[0] is the exterior boundary. Subsequent rings are holes.
-                # For the visual monolith, we primarily care about the exterior.
+                # Ring[0] is the exterior boundary.
                 if len(rings) > 0:
                     exterior = rings[0]
                     pts = transform_coords(exterior)

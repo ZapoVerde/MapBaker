@@ -1,13 +1,13 @@
 """
 @file scripts/debug/visualize_bundle.py
-@stamp 2025-12-30T16:00:00+08:00
+@stamp 2026-01-23T16:45:00+08:00
 @architectural-role Tooling (Debug)
 @description Reads a binary 'Vector Bundle' (.pak), extracts the building geometry,
              and renders a high-precision SVG wireframe.
-             Used to verify that binary assets can be successfully parsed and rendered.
+             Updated to color-code geometry by Type ID to verify 'Micro-Cover' baking.
 @core-principles
   1. BINARY PARSING: Manually unpacks the GSALBLDG vertex stream (Spec A5.6).
-  2. VISUAL VERIFICATION: If the SVG looks like buildings, the bake worked.
+  2. VISUAL VERIFICATION: Uses Type ID from vertex data to assign semantic colors.
   3. NO EXTERNAL DEPENDENCIES: Uses standard python libraries + binary_utils.
 @contract
   assertions:
@@ -32,6 +32,17 @@ import binary_utils
 VERTEX_FMT = '<fffBBHff'
 VERTEX_STRIDE = 24
 
+# Type ID to Hex Color Mapping
+TYPE_COLORS = {
+    0: "#9E9E9E", # Residential (Grey)
+    1: "#795548", # Industrial (Brown)
+    2: "#607D8B", # Commercial (Blue Grey)
+    3: "#E91E63", # Civic (Pink)
+    4: "#2196F3", # Tower (Blue)
+    5: "#4CAF50", # Vegetation (Green) - The new Micro-Cover
+    99: "#000000" # Unknown
+}
+
 def read_bundle_payload(pak_path, target_name):
     """Extracts a specific binary blob from the bundle."""
     with open(pak_path, 'rb') as f:
@@ -53,7 +64,10 @@ def read_bundle_payload(pak_path, target_name):
     return None
 
 def parse_buildings(blob):
-    """Parses raw vertex buffer into triangles."""
+    """
+    Parses raw vertex buffer into styled triangles.
+    Returns list of dicts: {'pts': [(x,z)...], 'type': int}
+    """
     if not blob: return []
     
     # 1. Read Blob Header (Universal)
@@ -66,17 +80,27 @@ def parse_buildings(blob):
     
     for i in range(0, num_verts, 3):
         # Read 3 vertices (1 Triangle)
-        tri = []
+        tri_pts = []
+        b_type = 0
+        
         for v in range(3):
             offset = (i + v) * VERTEX_STRIDE
             if offset + VERTEX_STRIDE > len(data): break
             
             chunk = data[offset:offset+VERTEX_STRIDE]
-            vx, vz, vy, _, _, _, _, _ = struct.unpack(VERTEX_FMT, chunk)
-            tri.append((vx, vz))
+            # Unpack: x, z, h, type, sector, id, nx, nz
+            vx, vz, vy, vt, vs, vid, vnx, vnz = struct.unpack(VERTEX_FMT, chunk)
+            tri_pts.append((vx, vz))
             
-        if len(tri) == 3:
-            triangles.append(tri)
+            # Capture type from the first vertex (assuming flat shaded / uniform type per tri)
+            if v == 0:
+                b_type = vt
+            
+        if len(tri_pts) == 3:
+            triangles.append({
+                'pts': tri_pts,
+                'type': b_type
+            })
             
     return triangles
 
@@ -86,8 +110,8 @@ def generate_svg(triangles, output_path):
         return
 
     # Calculate Bounds
-    all_x = [p[0] for t in triangles for p in t]
-    all_z = [p[1] for t in triangles for p in t]
+    all_x = [p[0] for t in triangles for p in t['pts']]
+    all_z = [p[1] for t in triangles for p in t['pts']]
     
     min_x, max_x = min(all_x), max(all_x)
     min_z, max_z = min(all_z), max(all_z)
@@ -104,16 +128,28 @@ def generate_svg(triangles, output_path):
     
     print(f"   📐 Bounds: X[{min_x:.1f} : {max_x:.1f}] Z[{min_z:.1f} : {max_z:.1f}]")
     
-    # SVG Header (Flip Y because Z grows down, but SVG Y grows down... wait.
-    # In Game: Z+ is South (Down). In SVG: Y+ is Down. 
-    # So Game Z maps directly to SVG Y.
-    
+    # SVG Header
     svg = [f'<svg viewBox="{vb_x} {vb_z} {vb_w} {vb_h}" xmlns="http://www.w3.org/2000/svg" style="background:#111">']
     
+    # Legend
+    legend_y = vb_z + 5
+    svg.append(f'<g transform="translate({vb_x + 5}, {legend_y})">')
+    for t_id, color in TYPE_COLORS.items():
+        svg.append(f'<rect y="{t_id * 5}" width="4" height="4" fill="{color}" />')
+        # Simple text (won't render in all viewers without font, but useful for browsers)
+        # svg.append(f'<text x="6" y="{t_id * 5 + 3}" fill="#CCC" font-size="2">Type {t_id}</text>')
+    svg.append('</g>')
+
     # Draw Triangles
+    # Sort by type to group draw calls visually (optional, but nice)
+    triangles.sort(key=lambda x: x['type'])
+    
     for t in triangles:
-        pts = f"{t[0][0]:.2f},{t[0][1]:.2f} {t[1][0]:.2f},{t[1][1]:.2f} {t[2][0]:.2f},{t[2][1]:.2f}"
-        svg.append(f'  <polygon points="{pts}" fill="#4CAF50" stroke="#2E7D32" stroke-width="0.2" opacity="0.8" />')
+        pts_str = f"{t['pts'][0][0]:.2f},{t['pts'][0][1]:.2f} {t['pts'][1][0]:.2f},{t['pts'][1][1]:.2f} {t['pts'][2][0]:.2f},{t['pts'][2][1]:.2f}"
+        
+        fill_col = TYPE_COLORS.get(t['type'], TYPE_COLORS[99])
+        
+        svg.append(f'  <polygon points="{pts_str}" fill="{fill_col}" stroke="{fill_col}" stroke-width="0.1" opacity="0.9" />')
         
     svg.append('</svg>')
     
@@ -144,6 +180,15 @@ def main():
     # 2. Parse
     tris = parse_buildings(blob)
     print(f"   🧩 Parsed {len(tris)} triangles.")
+    
+    # Count stats
+    stats = {}
+    for t in tris:
+        stats[t['type']] = stats.get(t['type'], 0) + 1
+        
+    print("   📊 Geometry Distribution:")
+    for t_id, count in stats.items():
+        print(f"      Type {t_id}: {count} tris")
     
     # 3. Render
     svg_name = os.path.basename(pak_path) + ".svg"
