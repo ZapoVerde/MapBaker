@@ -1,11 +1,12 @@
 """
 @file scripts/foundation/visuals_renderer.py
-@stamp 2026-01-23T15:55:00+08:00
+@stamp 2026-01-23T17:30:00+08:00
 @architectural-role Business Logic (Rendering)
 @description The Painter. Handles PIL/Pillow operations for generating the visual monolith.
-             Updated to support NLCD Raster Land Cover:
-             - Maps NLCD class codes (41, 42, 43, 52, 90, 95) to tactical green.
-             - Composites raster vegetation beneath hillshading for 3D depth.
+             Updated to support Multi-Class NLCD Visuals:
+             - Forest (Green): Rendered as Tactical Green.
+             - Farmland (Yellow/Orange): Rendered as Light Gold.
+             - Urban (Red/Pink): Rendered as Slate Grey.
 @core-principles
   1. DATA FUSION: Combines raster land cover with vector waterways and roads.
   2. DRAMATIC TOPOGRAPHY: Uses high Z-exaggeration and low sun angles.
@@ -34,9 +35,11 @@ import theatre_lib as lib
 import config
 
 # --- PALETTE ---
-COLOR_PAPER_TAN = (224, 216, 200) # #E0D8C8
-COLOR_TACTICAL_GREEN = (93, 126, 96) # #5D7E60
-COLOR_WATER_BLUE = (141, 168, 196) # #8DA8C4
+COLOR_PAPER_TAN = (224, 216, 200) # Base Ground
+COLOR_TACTICAL_GREEN = (70, 100, 70) # Darker Forest for contrast
+COLOR_FARMLAND_GOLD = (210, 195, 140) # Dry/Crops look
+COLOR_URBAN_GREY = (140, 140, 150) # Concrete/Asphalt
+COLOR_WATER_BLUE = (141, 168, 196) 
 COLOR_ROAD_GREY = (80, 80, 80)
 
 # DEBUG COLORS
@@ -158,79 +161,106 @@ def render_debug_overlay(original_lines, closures, debug_points, target_size, ou
     img.save(output_path)
     return img
 
-def _generate_vegetation_mask_from_nlcd(nlcd_path, target_size):
+def _extract_nlcd_masks(nlcd_path, target_size):
     """
-    Creates a binary mask where NLCD classes represent tactical vegetation.
-    Uses HSV color thresholding to detect Vegetation (Green) and Scrub (Tan/Brown).
+    Analyzes NLCD image to produce separate masks for Forest, Farmland, and Urban.
+    Returns: (forest_mask, farm_mask, urban_mask)
     """
     if not nlcd_path or not os.path.exists(nlcd_path):
-        return None
+        return None, None, None
     
     with Image.open(nlcd_path) as img:
-        img = img.convert('RGB').resize((target_size, target_size))
+        img = img.convert('RGB').resize((target_size, target_size), resample=Image.NEAREST)
         data = np.array(img)
         
-        # Convert RGB to HSV for robust color detection
-        # H: 0-179, S: 0-255, V: 0-255
+        # Convert RGB to HSV
+        # Hue ranges (OpenCV 0-179):
+        # Red/Pink (Urban): 0-10, 150-180
+        # Yellow/Orange (Farm): 15-45
+        # Green (Forest): 50-140
         hsv = cv2.cvtColor(data, cv2.COLOR_RGB2HSV)
         
-        # TARGET RANGES:
-        # 1. Scrub/Shrub (NLCD 52): Often Tan/Yellow-Brown. 
-        #    Yellow is ~30 deg (15 in OpenCV).
-        # 2. Forests (NLCD 41-43): Green to Dark Green.
-        #    Green is ~120 deg (60 in OpenCV).
-        # 3. Wetlands (NLCD 90/95): Cyan/Teal.
-        #    Cyan is ~180 deg (90 in OpenCV).
+        # 1. Forest Mask (Strict Green)
+        # Raising lower bound to 60 to avoid yellow/pasture
+        forest_lower = np.array([60, 20, 20])
+        forest_upper = np.array([140, 255, 255])
+        forest_mask = cv2.inRange(hsv, forest_lower, forest_upper)
         
-        # Broad Range: 
-        # Lower: Hue 15 (Yellow-Orange), Saturation 20 (Low-ish), Value 20 (Dark-ish)
-        # Upper: Hue 100 (Blue-Green), Saturation 255, Value 255
-        lower_veg = np.array([15, 20, 20])
-        upper_veg = np.array([100, 255, 255])
+        # 2. Farmland Mask (Yellow/Orange)
+        # NLCD Pasture (81) and Crops (82)
+        farm_lower = np.array([15, 20, 20])
+        farm_upper = np.array([55, 255, 255])
+        farm_mask = cv2.inRange(hsv, farm_lower, farm_upper)
         
-        mask = cv2.inRange(hsv, lower_veg, upper_veg)
+        # 3. Urban Mask (Red/Pink/Purple)
+        # NLCD Developed (21-24)
+        urban_lower1 = np.array([0, 10, 20])
+        urban_upper1 = np.array([10, 255, 255])
+        urban_mask1 = cv2.inRange(hsv, urban_lower1, urban_upper1)
         
-        # Apply slight morphology to clean up noise (optional, but good for rasters)
+        urban_lower2 = np.array([150, 10, 20])
+        urban_upper2 = np.array([179, 255, 255])
+        urban_mask2 = cv2.inRange(hsv, urban_lower2, urban_upper2)
+        
+        urban_mask = cv2.bitwise_or(urban_mask1, urban_mask2)
+        
+        # Cleaning
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3,3))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        forest_mask = cv2.morphologyEx(forest_mask, cv2.MORPH_OPEN, kernel)
+        farm_mask = cv2.morphologyEx(farm_mask, cv2.MORPH_OPEN, kernel)
         
-        return Image.fromarray(mask, mode='L')
+        return (
+            Image.fromarray(forest_mask, mode='L'),
+            Image.fromarray(farm_mask, mode='L'),
+            Image.fromarray(urban_mask, mode='L')
+        )
 
 def composite_monolith(manifest, mask, layers, height_path, target_size, nlcd_path=None):
     """
     Assembles the final image using the painter's algorithm.
-    Order: Land -> NLCD Vegetation -> Forests (OSM) -> Hillshade -> Ocean Mask -> Inland Water -> Waterways -> Roads.
+    Order: Land -> Urban -> Farmland -> NLCD Vegetation -> Forests (OSM) -> Hillshade -> Water -> Roads.
     """
     master = Image.new('RGB', (target_size, target_size), COLOR_PAPER_TAN)
     
-    # 1. USGS NLCD Land Cover (Raster Vegetation)
     if nlcd_path:
-        veg_mask = _generate_vegetation_mask_from_nlcd(nlcd_path, target_size)
-        if veg_mask:
-            veg_layer = Image.new('RGB', (target_size, target_size), COLOR_TACTICAL_GREEN)
-            master = Image.composite(veg_layer, master, veg_mask)
-            lib.logger.info("      🌿 Applied NLCD Vegetation Layer")
+        forest_mask, farm_mask, urban_mask = _extract_nlcd_masks(nlcd_path, target_size)
+        
+        # 1. Urban Layer
+        if urban_mask:
+            urban_layer = Image.new('RGB', (target_size, target_size), COLOR_URBAN_GREY)
+            master = Image.composite(urban_layer, master, urban_mask)
+            
+        # 2. Farmland Layer
+        if farm_mask:
+            farm_layer = Image.new('RGB', (target_size, target_size), COLOR_FARMLAND_GOLD)
+            master = Image.composite(farm_layer, master, farm_mask)
+            
+        # 3. Forest Layer
+        if forest_mask:
+            forest_layer = Image.new('RGB', (target_size, target_size), COLOR_TACTICAL_GREEN)
+            master = Image.composite(forest_layer, master, forest_mask)
+            lib.logger.info("      🌿 Applied NLCD Multi-Class Layers")
     
-    # 2. OSM Forests (Fallback / Supplemental)
+    # 4. OSM Forests (Fallback / Supplemental)
     draw = ImageDraw.Draw(master)
     for pts in layers.get('forest', []):
         if len(pts) > 2: 
             draw.polygon(pts, fill=COLOR_TACTICAL_GREEN)
 
-    # 3. Hillshading (Applied via Multiply to darken land and trees)
+    # 5. Hillshading (Applied via Multiply to darken land and trees)
     hs = generate_hillshade(height_path, target_size)
     if hs:
         hs_rgb = hs.convert('RGB')
         master = ImageChops.multiply(master, hs_rgb)
 
-    # 4. Ocean Composite (Masked)
+    # 6. Ocean Composite (Masked)
     if mask:
         water_layer = Image.new('RGB', (target_size, target_size), COLOR_WATER_BLUE)
         master = Image.composite(water_layer, master, mask)
         
     draw = ImageDraw.Draw(master)
 
-    # 5. Inland Water (Polygons / Lakes)
+    # 7. Inland Water (Polygons / Lakes)
     if 'water_inland' in layers:
         for pts in layers['water_inland']:
             if len(pts) > 2:
@@ -239,7 +269,7 @@ def composite_monolith(manifest, mask, layers, height_path, target_size, nlcd_pa
                 else:
                     draw.line(pts, fill=COLOR_WATER_BLUE, width=2)
 
-    # 6. Waterways
+    # 8. Waterways
     if 'rivers' in layers:
         for pts in layers['rivers']:
             if len(pts) > 1: draw.line(pts, fill=COLOR_WATER_BLUE, width=4)
@@ -250,7 +280,7 @@ def composite_monolith(manifest, mask, layers, height_path, target_size, nlcd_pa
         for pts in layers['streams']:
             if len(pts) > 1: draw.line(pts, fill=COLOR_WATER_BLUE, width=1)
 
-    # 7. Roads
+    # 9. Roads
     for pts in layers.get('roads', []):
         draw.line(pts, fill=COLOR_ROAD_GREY, width=2)
         
