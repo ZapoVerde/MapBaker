@@ -1,14 +1,13 @@
 """
 @file scripts/foundation/visuals_renderer.py
-@stamp 2026-01-23T19:50:00+08:00
+@stamp 2026-01-23T17:15:00+08:00
 @architectural-role Business Logic (Rendering)
 @description The Painter. Handles PIL/Pillow operations for generating the visual monolith.
-             Updated to enforce Single Source of Truth via config.py for Palettes, 
-             Thresholds, and Infrastructure Styles.
+             Updated to fix TypeError in Image.composite call.
 @core-principles
   1. SINGLE TRUTH: All colors and logic thresholds are sourced from scripts/config.py.
-  2. DATA FUSION: Combines raster land cover with vector waterways and roads.
-  3. COMPOSITE INTEGRITY: Orchestrates layers to ensure water is correctly masked by land.
+  2. DATA FUSION: Combines raster land cover (Water/Urban/Farm/Forest) with vector waterways.
+  3. COMPOSITE INTEGRITY: NLCD Water forms the base water layer; Vectors provide high-res definition.
 @api-declaration
   - generate_flood_mask(manifest, original_lines, closed_segments, target_size) -> Image
   - render_debug_overlay(original_lines, closures, debug_points, target_size, output_path, **kwargs) -> Image
@@ -156,10 +155,10 @@ def render_debug_overlay(original_lines, closures, debug_points, target_size, ou
 def _extract_nlcd_masks(nlcd_path, target_size):
     """
     Analyzes NLCD image to produce separate masks using Config Thresholds.
-    Returns: (forest_mask, farm_mask, urban_mask)
+    Returns: (forest_mask, farm_mask, urban_mask, water_mask)
     """
     if not nlcd_path or not os.path.exists(nlcd_path):
-        return None, None, None
+        return None, None, None, None
     
     with Image.open(nlcd_path) as img:
         img = img.convert('RGB').resize((target_size, target_size), resample=Image.NEAREST)
@@ -168,95 +167,102 @@ def _extract_nlcd_masks(nlcd_path, target_size):
         # Convert RGB to HSV
         hsv = cv2.cvtColor(data, cv2.COLOR_RGB2HSV)
         
-        # 1. Forest Mask (Uses CONFIG)
+        # 1. Forest Mask
         thresh_f = config.NLCD_THRESHOLDS['FOREST']
         forest_mask = cv2.inRange(hsv, thresh_f['LOWER'], thresh_f['UPPER'])
         
-        # 2. Farmland Mask (Uses CONFIG)
+        # 2. Farmland Mask
         thresh_fm = config.NLCD_THRESHOLDS['FARMLAND']
         farm_mask = cv2.inRange(hsv, thresh_fm['LOWER'], thresh_fm['UPPER'])
         
-        # 3. Urban Mask (Uses CONFIG - Multi-Range)
+        # 3. Urban Mask (Multi-Range)
         thresh_u = config.NLCD_THRESHOLDS['URBAN']
-        urban_mask1 = cv2.inRange(hsv, thresh_u['LOWER_A'], thresh_u['UPPER_A'])
-        urban_mask2 = cv2.inRange(hsv, thresh_u['LOWER_B'], thresh_u['UPPER_B'])
-        urban_mask = cv2.bitwise_or(urban_mask1, urban_mask2)
+        u1 = cv2.inRange(hsv, thresh_u['LOWER_A'], thresh_u['UPPER_A'])
+        u2 = cv2.inRange(hsv, thresh_u['LOWER_B'], thresh_u['UPPER_B'])
+        urban_mask = cv2.bitwise_or(u1, u2)
+
+        # 4. Water Mask (New)
+        thresh_w = config.NLCD_THRESHOLDS['WATER']
+        water_mask = cv2.inRange(hsv, thresh_w['LOWER'], thresh_w['UPPER'])
         
-        # Cleaning
+        # Cleaning (Morphological Operations)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3,3))
         forest_mask = cv2.morphologyEx(forest_mask, cv2.MORPH_OPEN, kernel)
         farm_mask = cv2.morphologyEx(farm_mask, cv2.MORPH_OPEN, kernel)
+        water_mask = cv2.morphologyEx(water_mask, cv2.MORPH_OPEN, kernel)
         
         return (
             Image.fromarray(forest_mask, mode='L'),
             Image.fromarray(farm_mask, mode='L'),
-            Image.fromarray(urban_mask, mode='L')
+            Image.fromarray(urban_mask, mode='L'),
+            Image.fromarray(water_mask, mode='L')
         )
 
 def composite_monolith(manifest, mask, layers, height_path, target_size, nlcd_path=None):
     """
-    Assembles the final image using the painter's algorithm using Config Styles.
-    Order: Land -> Urban -> Farmland -> NLCD Vegetation -> Forests (OSM) -> Hillshade -> Water -> Roads.
+    Assembles the final image using the painter's algorithm.
+    Prioritizes NLCD Raster data, then overlays Vector details.
     """
     master = Image.new('RGB', (target_size, target_size), config.PALETTE['PAPER_TAN'])
     
+    # 1. Apply NLCD Raster Layers
     if nlcd_path:
-        forest_mask, farm_mask, urban_mask = _extract_nlcd_masks(nlcd_path, target_size)
+        forest, farm, urban, water = _extract_nlcd_masks(nlcd_path, target_size)
         
-        # 1. Urban Layer
-        if urban_mask:
+        # Water (NLCD) - Applied first to establish the baseline water level
+        if water:
+            water_layer = Image.new('RGB', (target_size, target_size), config.PALETTE['WATER_BLUE'])
+            master = Image.composite(water_layer, master, water)
+
+        # Urban
+        if urban:
             urban_layer = Image.new('RGB', (target_size, target_size), config.PALETTE['URBAN_GREY'])
-            master = Image.composite(urban_layer, master, urban_mask)
+            master = Image.composite(urban_layer, master, urban)
             
-        # 2. Farmland Layer
-        if farm_mask:
+        # Farmland - FIXED: Removed invalid keyword argument
+        if farm:
             farm_layer = Image.new('RGB', (target_size, target_size), config.PALETTE['FARMLAND_GOLD'])
-            master = Image.composite(farm_layer, master, farm_mask)
+            master = Image.composite(farm_layer, master, farm)
             
-        # 3. Forest Layer
-        if forest_mask:
+        # Forest
+        if forest:
             forest_layer = Image.new('RGB', (target_size, target_size), config.PALETTE['TACTICAL_GREEN'])
-            master = Image.composite(forest_layer, master, forest_mask)
-            lib.logger.info("      🌿 Applied NLCD Multi-Class Layers")
+            master = Image.composite(forest_layer, master, forest)
+            
+        lib.logger.info("      🌿 Applied NLCD Multi-Class Layers (Water/Forest/Urban/Farm)")
     
-    # 4. OSM Forests (Fallback / Supplemental)
+    # 2. Apply Vector Ocean Mask (Legacy/Manual Override)
+    # If the user provided manual ocean seeds, this mask sits on top of NLCD
+    if mask:
+        water_layer = Image.new('RGB', (target_size, target_size), config.PALETTE['WATER_BLUE'])
+        master = Image.composite(water_layer, master, mask)
+
+    # 3. OSM Forests (Fallback / Supplemental)
     draw = ImageDraw.Draw(master)
     for pts in layers.get('forest', []):
         if len(pts) > 2: 
             draw.polygon(pts, fill=config.PALETTE['TACTICAL_GREEN'])
 
-    # 5. Hillshading (Applied via Multiply)
+    # 4. Hillshading (Applied via Multiply)
     hs = generate_hillshade(height_path, target_size)
     if hs:
         hs_rgb = hs.convert('RGB')
         master = ImageChops.multiply(master, hs_rgb)
 
-    # 6. Ocean Composite (Masked)
-    if mask:
-        water_layer = Image.new('RGB', (target_size, target_size), config.PALETTE['WATER_BLUE'])
-        master = Image.composite(water_layer, master, mask)
-        
     draw = ImageDraw.Draw(master)
 
-    # 7. Inland Water (Polygons / Lakes)
+    # 5. Inland Water Vectors (Polygons / Lakes) - Sharp Edges
     if 'water_inland' in layers:
+        col = config.VISUAL_STYLES['water']['default']['color']
         for pts in layers['water_inland']:
             if len(pts) > 2:
-                # Assuming generic water style for lakes
-                col = config.VISUAL_STYLES['water']['default']['color']
                 if pts[0] == pts[-1]:
                     draw.polygon(pts, fill=col)
                 else:
                     draw.line(pts, fill=col, width=2)
 
-    # 8. Waterways (Apply Config Styles)
-    # Mapping layer keys to config style keys
-    water_map = {
-        'rivers': 'river',
-        'canals': 'canal',
-        'streams': 'stream'
-    }
-    
+    # 6. Waterway Lines (Rivers/Streams)
+    water_map = {'rivers': 'river', 'canals': 'canal', 'streams': 'stream'}
     for layer_key, style_key in water_map.items():
         if layer_key in layers:
             style = config.VISUAL_STYLES['water'].get(style_key, config.VISUAL_STYLES['water']['default'])
@@ -264,8 +270,7 @@ def composite_monolith(manifest, mask, layers, height_path, target_size, nlcd_pa
                 if len(pts) > 1:
                     draw.line(pts, fill=style['color'], width=style['width'])
 
-    # 9. Roads
-    # Visuals Core passes generic 'roads' layer without types. Use Default Style.
+    # 7. Roads
     road_style = config.VISUAL_STYLES['road']['default']
     for pts in layers.get('roads', []):
         draw.line(pts, fill=road_style['color'], width=road_style['width'])

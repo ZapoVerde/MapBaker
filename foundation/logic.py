@@ -1,110 +1,239 @@
 """
-@file scripts/config.py
-@stamp 2026-01-23T20:30:00+08:00
-@architectural-role Configuration
-@description Centralized engine-wide constants for theatre asset generation. 
-             Defines Visual Palette, NLCD Thresholds, Infrastructure Styles, AND Physical Analysis constants.
-             Serves as the Single Source of Truth for "What a map looks like" and "How terrain is interpreted".
+@file scripts/foundation/logic.py
+@stamp 2026-01-23T23:30:00+08:00
+@architectural-role Business Logic (Strategic Data)
+@description Generates the 'data.png' Logic Map with Deep Forest analysis.
+             Rasterizes vector data into specific color channels:
+             - RED: Speed (0 = Impassable, 255 = Highway).
+             - GREEN: Cover (0 = Open, 255 = Bunker/Deep Forest).
+             - BLUE: Type (0 = Ground, 200 = Building, 255 = Water).
+             
+             Implements "Deep Woods" logic: Areas > 50m from a forest edge become impassable
+             unless traversed by a road.
 @core-principles
-  1. SINGLE SOURCE OF TRUTH: Defines visuals and logic thresholds in one place to prevent drift.
-  2. GLOBAL CONSTANTS: Must NOT contain theatre-specific data.
-  3. STYLE & PHYSICS AUTHORITY: Dictates the "Sim-Cade" aesthetic and physical traversal rules.
+  1. DATA ENCODING: R=Speed, G=Cover, B=Type.
+  2. DEPTH ANALYSIS: Uses cv2.distanceTransform to detect deep wilderness.
+  3. LAYER PRIORITY: Roads > Water > Buildings > Forest > Ground.
+@api-declaration
+  - generate_logic_map(manifest: dict) -> str
 @contract
   assertions:
-    purity: pure
+    purity: mutates
     state_ownership: none
-    external_io: none
+    external_io: [file_read, file_write]
 """
 
 import os
+import sys
 import numpy as np
+import cv2
+from PIL import Image, ImageDraw
 
-# --- GLOBAL ENGINE CALIBRATION ---
-MAX_ENGINE_HEIGHT = 4000.0 
+# Ensure pipeline imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# --- RESOLUTION STANDARDS ---
-TILE_SIZE = 256
-TEXTURE_SIZE = 2048 # Physics/Logic (2k)
-VISUAL_TEXTURE_SIZE = 4096 # Monolith (4k)
-SAT_ZOOM_LEVEL = 13
-ZOOM_LEVELS = [13, 14, 15, 16, 17]
+import theatre_lib as lib
+import network
+import config
 
-# --- TERRAIN ANALYSIS CONFIG (New) ---
-# Defines the physical interpretation of the Z18 heightmap data.
-TERRAIN_ANALYSIS = {
-    'METERS_PER_PIXEL_Z18': 0.6, # The resolution we request from USGS
-    'DITCH_THRESHOLD': 0.8,      # Meters depth to qualify as a ditch (Cover)
-    'RIDGE_THRESHOLD': 1.2,      # Meters height to qualify as a berm/hedgerow (Cover)
-    'KERNEL_SIZE': 9             # Convolution kernel size for high-pass filtering
-}
+# --- GAMEPLAY CONSTANTS ---
+# Red Channel (Speed)
+SPEED_HWY = 255
+SPEED_PRI = 200
+SPEED_SEC = 150
+SPEED_TRK = 100
+SPEED_OFFROAD = 60
+SPEED_FOREST_EDGE = 40
+SPEED_IMPASSABLE = 0
 
-# --- VISUAL PALETTE (A3 Spec) ---
-# The "Sim-Cade" Aesthetic
-PALETTE = {
-    'PAPER_TAN':      (224, 216, 200), # #E0D8C8 - Base Ground
-    'TACTICAL_GREEN': (70, 100, 70),   # #466446 - Forest
-    'FARMLAND_GOLD':  (210, 195, 140), # #D2C38C - Agriculture
-    'URBAN_GREY':     (140, 140, 150), # #8C8C96 - Urban
-    'WATER_BLUE':     (141, 168, 196), # #8DA8C4 - Water
-    'ROAD_GREY':      (80, 80, 80),    # #505050 - Roads
-    'INK_BLACK':      (0, 0, 0),       # Ditches/Lines
-}
+# Green Channel (Cover)
+COVER_FOREST_DEEP = 255
+COVER_FOREST_EDGE = 200
+COVER_BUILDING = 255
+COVER_OPEN = 0
 
-# --- NLCD CLASSIFICATION THRESHOLDS (OpenCV HSV) ---
-# Used to segment the WMS imagery into logical layers.
-# OpenCV H: 0-179, S: 0-255, V: 0-255
-NLCD_THRESHOLDS = {
-    'FOREST': {
-        # Strict Green (Excludes yellow pasture)
-        'LOWER': np.array([60, 20, 20]),
-        'UPPER': np.array([140, 255, 255])
-    },
-    'FARMLAND': {
-        # Yellow/Orange/Lime
-        'LOWER': np.array([15, 20, 20]),
-        'UPPER': np.array([55, 255, 255])
-    },
-    'URBAN': {
-        # Red/Pink/Purple (Two ranges due to Hue wrapping)
-        'LOWER_A': np.array([0, 10, 20]),
-        'UPPER_A': np.array([10, 255, 255]),
-        'LOWER_B': np.array([150, 10, 20]),
-        'UPPER_B': np.array([179, 255, 255])
+# Blue Channel (Type)
+TYPE_WATER = 255
+TYPE_BUILDING = 200
+TYPE_GROUND = 0
+
+# Forest Logic
+DEPTH_EDGE_M = 50.0 # Meters from edge where forest becomes impassable
+
+def generate_logic_map(manifest):
+    """
+    Rasterizes the Strategic Logic Map (data.png) with Deep Forest occlusion.
+    """
+    tid = manifest['id']
+    base_dir = manifest['base_path']
+    origin = manifest['origin']
+    
+    # 1. Setup Canvas
+    size = config.VISUAL_TEXTURE_SIZE 
+    meters_per_pixel = lib.THEATRE_SIZE_M / size
+    
+    # Background: Offroad Speed, No Cover, Ground Type
+    # We work with Numpy arrays for the base layers to allow masking
+    base_r = np.full((size, size), SPEED_OFFROAD, dtype=np.uint8)
+    base_g = np.full((size, size), COVER_OPEN, dtype=np.uint8)
+    base_b = np.full((size, size), TYPE_GROUND, dtype=np.uint8)
+    
+    lib.logger.info(f"🧠 Generating Logic Map for '{tid}' ({size}x{size})...")
+
+    # 2. Fetch Data
+    s, w, n, e = lib.get_latlon_bbox(origin['lat'], origin['lon'])
+    
+    # We explicitly fetch vegetation vectors if NLCD is off, otherwise rely on raster
+    use_landcover = manifest.get('use_usgs_landcover', False)
+    forest_ql = ""
+    if not use_landcover:
+        forest_ql = f"""
+        way["natural"~"wood|scrub"]({s},{w},{n},{e});
+        way["landuse"~"forest|orchard"]({s},{w},{n},{e});
+        """
+
+    query = f"""
+    [out:json][timeout:180];
+    (
+      way["highway"~"motorway|trunk|primary|secondary|tertiary|track|service"]({s},{w},{n},{e});
+      way["natural"="water"]({s},{w},{n},{e});
+      relation["natural"="water"]({s},{w},{n},{e});
+      way["building"]({s},{w},{n},{e});
+      {forest_ql}
+    );
+    (._;>;);
+    out body;
+    """
+    
+    try:
+        osm = network.query_overpass(query)
+    except Exception as err:
+        lib.logger.error(f"   ❌ Logic Map failed during OSM query: {err}")
+        return None
+
+    # 3. Project Nodes
+    node_map = {}
+    for el in osm['elements']:
+        if el['type'] == 'node':
+            gx, gz = lib.project_to_game(el['lat'], el['lon'], origin['lat'], origin['lon'])
+            px, py = lib.world_to_pixel(gx, gz, size)
+            node_map[el['id']] = (px, py)
+
+    # 4. Parse Vectors
+    features = {
+        'water': [],
+        'forest_vec': [],
+        'roads': [],
+        'buildings': []
     }
-}
+    
+    for el in osm['elements']:
+        if el['type'] == 'way' and 'nodes' in el:
+            pts = [node_map[nid] for nid in el['nodes'] if nid in node_map]
+            if len(pts) < 2: continue
+            
+            tags = el.get('tags', {})
+            
+            if 'building' in tags:
+                features['buildings'].append(pts)
+            elif 'highway' in tags:
+                features['roads'].append((pts, tags['highway']))
+            elif tags.get('natural') == 'water':
+                features['water'].append(pts)
+            elif not use_landcover and (tags.get('natural') == 'wood' or tags.get('landuse') == 'forest'):
+                features['forest_vec'].append(pts)
 
-# --- INFRASTRUCTURE STYLES (Visuals) ---
-# Widths are in pixels relative to 4096px global map.
-VISUAL_STYLES = {
-    'water': {
-        'river':   {'width': 4, 'color': PALETTE['WATER_BLUE']},
-        'canal':   {'width': 2, 'color': PALETTE['WATER_BLUE']},
-        'stream':  {'width': 1, 'color': PALETTE['WATER_BLUE']},
-        'default': {'width': 1, 'color': PALETTE['WATER_BLUE']}
-    },
-    'road': {
-        'motorway':    {'width': 6, 'color': PALETTE['ROAD_GREY']},
-        'trunk':       {'width': 6, 'color': PALETTE['ROAD_GREY']},
-        'primary':     {'width': 5, 'color': PALETTE['ROAD_GREY']},
-        'secondary':   {'width': 5, 'color': PALETTE['ROAD_GREY']},
-        'tertiary':    {'width': 3, 'color': PALETTE['ROAD_GREY']},
-        'residential': {'width': 3, 'color': PALETTE['ROAD_GREY']},
-        'track':       {'width': 2, 'color': PALETTE['ROAD_GREY']},
-        'service':     {'width': 2, 'color': PALETTE['ROAD_GREY']},
-        'default':     {'width': 2, 'color': PALETTE['ROAD_GREY']}
-    }
-}
+    # --- 5. FOREST DEPTH ANALYSIS (The Core Logic) ---
+    forest_mask_arr = None
 
-# --- PATH & NAMESPACE PROTOCOLS ---
-PROJECT_ROOT = os.getcwd()
-THEATRE_ASSETS_ROOT = "public/assets/theatres"
-MANIFEST_FILENAME = 'manifest.json'
-HEIGHT_FILENAME = 'heightmap.bin'
-LOGIC_FILENAME = 'data.png'
-SAT_FILENAME = 'monolith.jpg' # Legacy fallback name, usually png now
-TOPO_FILENAME = 'topo-monolith.jpg'
-VECTORS_FILENAME = 'vectors.json'
-LANDCLASS_FILENAME = 'landclass.json'
+    if use_landcover:
+        # A. Raster Path (NLCD)
+        nlcd_path = os.path.join(base_dir, "landcover_global.png")
+        if os.path.exists(nlcd_path):
+            try:
+                lib.logger.info("   🌲 Analyzing NLCD Depth...")
+                with Image.open(nlcd_path) as img:
+                    img = img.convert('RGB').resize((size, size), resample=Image.NEAREST)
+                    data = np.array(img)
+                    hsv = cv2.cvtColor(data, cv2.COLOR_RGB2HSV)
+                    thresh = config.NLCD_THRESHOLDS['FOREST']
+                    forest_mask_arr = cv2.inRange(hsv, thresh['LOWER'], thresh['UPPER'])
+            except Exception as e:
+                lib.logger.error(f"   ⚠️ NLCD Error: {e}")
+    else:
+        # B. Vector Path (OSM)
+        if features['forest_vec']:
+            lib.logger.info("   🌲 Analyzing Vector Depth...")
+            forest_img = Image.new('L', (size, size), 0)
+            d = ImageDraw.Draw(forest_img)
+            for pts in features['forest_vec']:
+                if len(pts) > 2: d.polygon(pts, fill=255)
+            forest_mask_arr = np.array(forest_img)
 
-# R2 Storage
-R2_BUCKET_NAME = "grid-salvo-maps"
+    # Apply Distance Transform
+    if forest_mask_arr is not None:
+        # Distance from zero pixels (non-forest). So inside forest, distance increases.
+        dist_px = cv2.distanceTransform(forest_mask_arr, cv2.DIST_L2, 5)
+        dist_m = dist_px * meters_per_pixel
+        
+        is_forest = forest_mask_arr > 0
+        
+        # Rule 1: Edge (0 - 50m) -> Slow speed, Good cover
+        mask_edge = is_forest & (dist_m <= DEPTH_EDGE_M)
+        base_r[mask_edge] = SPEED_FOREST_EDGE
+        base_g[mask_edge] = COVER_FOREST_EDGE
+        
+        # Rule 2: Deep Woods (> 50m) -> Impassable, Max cover
+        mask_deep = is_forest & (dist_m > DEPTH_EDGE_M)
+        base_r[mask_deep] = SPEED_IMPASSABLE
+        base_g[mask_deep] = COVER_FOREST_DEEP
+
+    # --- 6. COMPOSITE OVERLAYS (Vector Priorities) ---
+    # Convert back to PIL for vector drawing (easier than cv2 poly)
+    # Combine channels
+    rgb = np.dstack((base_r, base_g, base_b))
+    img = Image.fromarray(rgb, mode='RGB')
+    draw = ImageDraw.Draw(img)
+
+    # A. Water (Blocks movement)
+    for pts in features['water']:
+        if len(pts) > 2:
+            draw.polygon(pts, fill=(SPEED_IMPASSABLE, COVER_OPEN, TYPE_WATER))
+
+    # B. Buildings (Block vehicles, High Cover)
+    for pts in features['buildings']:
+        if len(pts) > 2:
+            draw.polygon(pts, fill=(SPEED_IMPASSABLE, COVER_BUILDING, TYPE_BUILDING))
+
+    # C. Roads (The "Cut Through")
+    # Must be drawn LAST to cut through Deep Forest and Water
+    for pts, hw_type in features['roads']:
+        width = 4
+        speed = SPEED_SEC
+        
+        if hw_type in ['motorway', 'trunk']:
+            speed = SPEED_HWY; width = 8
+        elif hw_type == 'primary':
+            speed = SPEED_PRI; width = 6
+        elif hw_type == 'track':
+            speed = SPEED_TRK; width = 3
+            
+        # Draw Line: R=Speed, G=0 (Roads have no cover), B=Ground
+        draw.line(pts, fill=(speed, COVER_OPEN, TYPE_GROUND), width=width)
+
+    # D. Ocean Override (Optional)
+    override_path = os.path.join(base_dir, "ocean_override.png")
+    if os.path.exists(override_path):
+        try:
+            mask = Image.open(override_path).convert('L').resize((size, size))
+            water_fill = Image.new('RGB', (size, size), (SPEED_IMPASSABLE, COVER_OPEN, TYPE_WATER))
+            img = Image.composite(img, water_fill, mask)
+        except Exception:
+            pass
+
+    # 7. Save
+    out_path = os.path.join(base_dir, "data.png")
+    img.save(out_path)
+    
+    lib.logger.info(f"   ✅ Logic Map saved: {out_path}")
+    return out_path

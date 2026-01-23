@@ -1,15 +1,14 @@
 """
 @file scripts/foundation/visuals_core.py
-@stamp 2026-01-23T15:20:00+08:00
+@stamp 2026-01-23T17:45:00+08:00
 @architectural-role Business Logic (Orchestrator)
 @description The Master Visuals Controller. 
-             Updated to support USGS NLCD Land Cover.
-             - If 'use_usgs_landcover' is True: Fetches NLCD raster, suppresses OSM forests.
-             - If 'use_usgs_hydro' is True: Fetches NHD vectors, suppresses OSM water.
+             Optimized to skip expensive Vector Topology (Stamping/Masking) when 
+             NLCD Land Cover is available to provide the water layer.
 @core-principles
   1. SOURCE FLEXIBILITY: Toggles between OSM and USGS for both Hydro and Landcover.
-  2. RASTER INTEGRATION: Ingests NLCD data as a raster layer for the renderer.
-  3. PIPELINE CONSISTENCY: Saves intermediate assets (landcover_global.png) to disk.
+  2. PERFORMANCE: Bypasses vector flood-fill if NLCD raster is authoritative.
+  3. COMPOSITE INTEGRITY: Retains vector lines for sharp edges even when using NLCD fill.
 @api-declaration
   - generate_visual_monolith(manifest: dict) -> str | None
 @contract
@@ -36,7 +35,7 @@ from foundation import fetch_nlcd
 
 # --- CONSTANTS ---
 FINAL_SIZE = config.VISUAL_TEXTURE_SIZE # 4096px
-STAMP_BUFFER_M = 10000.0 # Keep lines 10km outside theatre bounds for robustness
+STAMP_BUFFER_M = 10000.0 
 
 def load_macro_coastlines(manifest):
     """
@@ -76,7 +75,7 @@ def load_macro_coastlines(manifest):
             gx, gz = lib.project_to_game(lat, lon, origin['lat'], origin['lon'])
             projected.append((gx, gz))
             
-            # Simple AABB check to see if this segment interacts with our theatre
+            # Simple AABB check
             if min_x <= gx <= max_x and min_z <= gz <= max_z:
                 in_bounds = True
                 
@@ -104,15 +103,22 @@ def generate_visual_monolith(manifest):
     if use_hydro: lib.logger.info("   🇺🇸 USGS Hydrography Enabled (NHDPlus HR)")
     if use_landcover: lib.logger.info("   🇺🇸 USGS Land Cover Enabled (NLCD 2021)")
 
-    # --- STEP 0: MACRO STAMPING ---
-    macro_coastline = load_macro_coastlines(manifest)
+    # --- STEP 0: MACRO STAMPING (Skip if NLCD) ---
+    # If using NLCD, we don't need the macro region to seal the ocean mask.
+    macro_coastline = None
+    if not use_landcover:
+        macro_coastline = load_macro_coastlines(manifest)
+    else:
+        lib.logger.info("   ⏩ NLCD Active: Skipping Macro Coastline Stamping.")
+
+    # If we didn't load macro lines (either skipped or failed), we rely on OSM local lines.
     use_osm_coast = (macro_coastline is None)
 
     # --- STEP 1: INGEST (Local Detail) ---
     s, w, n, e = lib.get_latlon_bbox(origin['lat'], origin['lon'])
     
-    # Construct QL
-    coastline_ql = 'way["natural"="coastline"]({s},{w},{n},{e});' if use_osm_coast else ''
+    # Construct QL - FIX: Added 'f' prefix for string interpolation
+    coastline_ql = f'way["natural"="coastline"]({s},{w},{n},{e});' if use_osm_coast else ''
     
     # Water Query (Skip if USGS)
     water_ql = ""
@@ -162,7 +168,6 @@ def generate_visual_monolith(manifest):
                     if member['type'] == 'way':
                         way_inheritance[member['ref']] = parent_tags
 
-    # Granular Vector Storage
     vectors_m = {
         'coastline': macro_coastline if macro_coastline else [],
         'water_inland': [], 
@@ -224,18 +229,25 @@ def generate_visual_monolith(manifest):
             nlcd_path = os.path.join(base_dir, "landcover_global.png")
             nlcd_img.save(nlcd_path)
 
-    # --- STEP 3: COASTLINE TOPOLOGY ---
-    lib.logger.info("   🔧 Analyzing Coastline Topology...")
-    coast_closures_m, coast_report, coast_debug_pts = topo.close_coastlines(
-        manifest, 
-        vectors_m['coastline'], 
-        lib.THEATRE_SIZE_M
-    )
-    
-    with open(os.path.join(base_dir, "topology_report.json"), 'w') as f:
-        json.dump(coast_report, f, indent=2)
+    # --- STEP 3: COASTLINE TOPOLOGY (Skip if NLCD) ---
+    coast_closures_m = []
+    coast_debug_pts = []
+    mask = None
+
+    if not use_landcover:
+        lib.logger.info("   🔧 Analyzing Coastline Topology...")
+        coast_closures_m, coast_report, coast_debug_pts = topo.close_coastlines(
+            manifest, 
+            vectors_m['coastline'], 
+            lib.THEATRE_SIZE_M
+        )
+        with open(os.path.join(base_dir, "topology_report.json"), 'w') as f:
+            json.dump(coast_report, f, indent=2)
+    else:
+        lib.logger.info("   ⏩ NLCD Active: Skipping Coastline Topology & Masking.")
 
     # --- STEP 4: RIVER TOPOLOGY ---
+    # We keep this for river connectivity visual improvements
     lib.logger.info("   🔧 Analyzing River Topology...")
     river_overrides = manifest.get('river_overrides', [])
     major_waterways = vectors_m['rivers'] + vectors_m['canals']
@@ -262,34 +274,36 @@ def generate_visual_monolith(manifest):
         'rivers': to_pixels(vectors_m['rivers']),
         'canals': to_pixels(vectors_m['canals']),
         'streams': to_pixels(vectors_m['streams']),
-        'forest': to_pixels(vectors_m['forest']), # Empty if using NLCD
+        'forest': to_pixels(vectors_m['forest']),
         'roads': to_pixels(vectors_m['roads'])
     }
     coast_closures_px = to_pixels(coast_closures_m)
     river_closures_px = to_pixels(river_closures_m)
 
-    # --- STEP 6: RENDERING & DEBUG ---
+    # --- STEP 6: MASK & DEBUG ---
     show_labels = manifest.get('debug_show_all_labels', False)
     
-    lib.logger.info("   🌊 Generating Ocean Mask...")
-    mask = render.generate_flood_mask(
-        manifest, 
-        layers_px['coastline'], 
-        coast_closures_px, 
-        FINAL_SIZE
-    )
-
-    # Debug Outputs
-    render.render_debug_overlay(
-        layers_px['coastline'], 
-        coast_closures_px, 
-        coast_debug_pts, 
-        FINAL_SIZE, 
-        os.path.join(base_dir, "topology_debug.png"),
-        show_all_labels=show_labels,
-        mask=mask
-    )
+    if not use_landcover:
+        lib.logger.info("   🌊 Generating Ocean Mask (Legacy Vector Mode)...")
+        mask = render.generate_flood_mask(
+            manifest, 
+            layers_px['coastline'], 
+            coast_closures_px, 
+            FINAL_SIZE
+        )
+        
+        # Only render expensive debug overlay if we did topology
+        render.render_debug_overlay(
+            layers_px['coastline'], 
+            coast_closures_px, 
+            coast_debug_pts, 
+            FINAL_SIZE, 
+            os.path.join(base_dir, "topology_debug.png"),
+            show_all_labels=show_labels,
+            mask=mask
+        )
     
+    # Always render river debug as it's lightweight
     render.render_debug_overlay(
         layers_px['rivers'] + layers_px['canals'], 
         river_closures_px, 
@@ -298,7 +312,7 @@ def generate_visual_monolith(manifest):
         os.path.join(base_dir, "river_topology_debug.png"),
         show_all_labels=show_labels,
         line_color=render.C_RIVER_VEC,
-        mask=mask
+        mask=mask # Might be None
     )
     
     # Final Composition
@@ -307,10 +321,9 @@ def generate_visual_monolith(manifest):
     
     height_path = os.path.join(base_dir, "heightmap_global.bin")
     
-    # Pass NLCD path to renderer
     out_path = render.composite_monolith(
         manifest,
-        mask,
+        mask, # None if NLCD
         layers_px,
         height_path,
         FINAL_SIZE,

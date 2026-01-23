@@ -1,0 +1,69 @@
+name: MapBaker Pipeline
+
+on:
+  # Manual Trigger button in GitHub Actions UI
+  workflow_dispatch:
+    inputs:
+      theatre_id:
+        description: 'Theatre ID (e.g., krasnovia_gap)'
+        required: true
+        default: 'krasnovia_gap'
+      sector:
+        description: 'Sector (center, full, or x_y)'
+        required: true
+        default: 'center'
+      force:
+        description: 'Force Full Rebuild'
+        type: boolean
+        default: false
+      upload:
+        description: 'Upload to R2'
+        type: boolean
+        default: true
+
+jobs:
+  bake:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.10"
+
+      - name: Install System Libraries
+        # pngquant for image optimization, libgl1 for OpenCV
+        run: sudo apt-get install -y pngquant libgl1
+
+      - name: Install Python Dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Bake Pipeline
+        env:
+          # Secrets injected into environment variables
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          # Construct flags based on inputs
+          FLAGS=""
+          
+          if [[ "${{ inputs.force }}" == "true" ]]; then
+            FLAGS="$FLAGS --force"
+          fi
+          
+          if [[ "${{ inputs.upload }}" == "true" ]]; then
+            FLAGS="$FLAGS --upload"
+          fi
+
+          # --check-cloud allows skipping assets that already exist on R2
+          # We execute the script at the ROOT path
+          python bake_assets.py ${{ inputs.theatre_id }} \
+            --sector ${{ inputs.sector }} \
+            --check-cloud \
+            $FLAGS

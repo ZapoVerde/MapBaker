@@ -1,15 +1,14 @@
 """
 @file scripts/config.py
-@stamp 2026-01-23T21:45:00+08:00
+@stamp 2026-01-23T23:50:00+08:00
 @architectural-role Configuration
-@description Centralized engine-wide constants for theatre asset generation. 
-             Defines Visual Palette, NLCD Thresholds, Infrastructure Styles, 
-             Physical Analysis constants, Building Classification, Procedural Geometry,
-             AND Destruction Generation rules.
+@description Centralized engine-wide constants.
+             Updated NLCD Thresholds to distinctively separate Water from Forest.
+             NLCD Class 11 (Water) is Blue (~120 Hue).
+             NLCD Class 41-43 (Forest) is Green (~60 Hue).
 @core-principles
   1. SINGLE SOURCE OF TRUTH: Defines visuals, logic, and game balance constants.
-  2. NO LEGACY GHOSTS: Deprecated zoom levels and tile sizes have been pruned.
-  3. STYLE & PHYSICS AUTHORITY: Dictates the "Sim-Cade" aesthetic and physical traversal rules.
+  2. NLCD AUTHORITY: Uses pixel data for Ocean/Water definition instead of vectors.
 @contract
   assertions:
     purity: pure
@@ -62,12 +61,11 @@ MICRO_COVER = {
 }
 
 # --- DESTRUCTION (RUBBLE GENERATION) ---
-# Controls the density and placement of pre-baked debris fields.
 DESTRUCTION = {
-    'DENSITY_FACTOR': 20.0, # One debris slot per 20m² of footprint
-    'MIN_SLOTS': 1,         # Minimum chunks per building
-    'MAX_SLOTS': 20,        # Maximum chunks per building (Performance cap)
-    'MAX_ATTEMPTS': 10      # Rejection sampling multiplier
+    'DENSITY_FACTOR': 20.0,
+    'MIN_SLOTS': 1,
+    'MAX_SLOTS': 20,
+    'MAX_ATTEMPTS': 10
 }
 
 # --- VISUAL PALETTE (A3 Spec) ---
@@ -82,18 +80,29 @@ PALETTE = {
 }
 
 # --- NLCD CLASSIFICATION THRESHOLDS (OpenCV HSV) ---
+# OpenCV H: 0-179, S: 0-255, V: 0-255
+# Green ~ 60, Blue ~ 120, Yellow ~ 30, Red ~ 0/180
 NLCD_THRESHOLDS = {
+    'WATER': {
+        # Blue (NLCD 11 Open Water + 90/95 Wetlands)
+        'LOWER': np.array([95, 40, 40]),
+        'UPPER': np.array([145, 255, 255])
+    },
     'FOREST': {
-        'LOWER': np.array([60, 20, 20]),
-        'UPPER': np.array([140, 255, 255])
+        # Green (NLCD 41/42/43 Deciduous/Evergreen/Mixed)
+        # Tightened to exclude Blue (Water) and Yellow (Farm)
+        'LOWER': np.array([35, 20, 20]),
+        'UPPER': np.array([90, 255, 255])
     },
     'FARMLAND': {
+        # Yellow/Orange (NLCD 81/82 Pasture/Crops)
         'LOWER': np.array([15, 20, 20]),
-        'UPPER': np.array([55, 255, 255])
+        'UPPER': np.array([34, 255, 255])
     },
     'URBAN': {
+        # Red/Pink (NLCD 21-24 Developed)
         'LOWER_A': np.array([0, 10, 20]),
-        'UPPER_A': np.array([10, 255, 255]),
+        'UPPER_A': np.array([14, 255, 255]),
         'LOWER_B': np.array([150, 10, 20]),
         'UPPER_B': np.array([179, 255, 255])
     }

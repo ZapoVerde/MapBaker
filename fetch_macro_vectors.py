@@ -1,15 +1,14 @@
 """
 @file scripts/fetch_macro_vectors.py
-@stamp 2026-01-23T14:10:00+08:00
+@stamp 2026-01-23T17:15:00+08:00
 @architectural-role Tooling (Data Ingestion)
-@description Fetches massive regional coastline datasets (Macro-Regions) to serve as 
-             the authoritative 'Mother Map' for individual theatres.
-             Acquires vector data for the entire Salish Sea (Vancouver to Seattle) 
-             to resolve boundary edge-cases in smaller theatre crops.
-@core-principles
-  1. MACRO TRUTH: The coastline is defined at a regional scale, ensuring continuity across theatre boundaries.
-  2. VECTOR PURITY: Data is stored as raw WGS84 GeoJSON to avoid projection distortion until 'stamping'.
-  3. REUSABILITY: Generates a common asset used by multiple theatres in the same region.
+@description Fetches massive regional coastline datasets (Macro-Regions).
+             Defines the "Mother Map" for the Salish Sea to ensure coastline continuity.
+             Bounds: 
+               North: 50.0 (Past Vancouver BC)
+               South: 47.0 (Past Seattle/Tacoma)
+               West: -125.0 (Pacific Ocean)
+               East: -121.0 (Cascades - CRITICAL FIX to prevent mainland leaking)
 @api-declaration
   - fetch_macro_region(name, bounds) -> str
 @contract
@@ -32,15 +31,14 @@ import theatre_lib as lib
 import network
 
 # --- CONFIGURATION ---
-# Default Bounds: Salish Sea (North Vancouver to South Seattle/Tacoma)
-# Lat: ~47.0 to ~50.0 (3 degrees ~ 330km)
-# Lon: -125.0 to -122.0
+# Salish Sea Macro Region
+# Covers: Vancouver Island, Olympic Peninsula, Puget Sound, Fraser Valley
 MACRO_REGIONS = {
     "salish_sea": {
-        "s": 47.0,
-        "w": -125.0,
-        "n": 50.0,
-        "e": -122.0
+        "s": 47.0,   # South of Olympia/Tacoma
+        "w": -125.0, # West of Cape Flattery
+        "n": 50.0,   # North of Vancouver/Squamish
+        "e": -121.0  # East of Glacier Peak (Deep in Cascades)
     }
 }
 
@@ -68,7 +66,6 @@ def fetch_macro_region(name, bounds):
         return None
 
     # 2. Convert to GeoJSON (LineStrings)
-    # We map Node IDs to Lat/Lon
     lib.logger.info("   🔄 Processing vectors...")
     node_map = {}
     for el in osm_data['elements']:
@@ -119,24 +116,15 @@ def fetch_macro_region(name, bounds):
 def main():
     parser = argparse.ArgumentParser(description="Fetch Macro-Region Coastlines")
     parser.add_argument("--region", default="salish_sea", help="Predefined region name")
-    parser.add_argument("--custom", nargs=4, type=float, metavar=('S', 'W', 'N', 'E'), 
-                        help="Custom bounds: South West North East")
     
     args = parser.parse_args()
     
     bounds = MACRO_REGIONS.get(args.region)
-    name = args.region
-    
-    if args.custom:
-        s, w, n, e = args.custom
-        bounds = {"s": s, "w": w, "n": n, "e": e}
-        name = "custom_region"
-    
     if not bounds:
-        lib.logger.error(f"Unknown region '{args.region}' and no custom bounds provided.")
+        lib.logger.error(f"Unknown region '{args.region}'")
         sys.exit(1)
         
-    fetch_macro_region(name, bounds)
+    fetch_macro_region(args.region, bounds)
 
 if __name__ == "__main__":
     main()
