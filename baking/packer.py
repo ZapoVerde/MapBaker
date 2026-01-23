@@ -1,22 +1,31 @@
 """
 @file scripts/baking/packer.py
-@stamp 2025-12-24T23:30:00Z
+@stamp 2025-12-29T18:00:00+08:00
 @architectural-role Serialization Layer
 @description Writes the final binary assets to disk with A5-compliant headers.
              Generates the building_index.bin lookup table.
+             Refactored to use the authoritative 'binary_utils' library.
 @core-principles
-1. SPEC COMPLIANCE: Enforces the 32-byte Universal Header (A5.4).
-2. INDEX GENERATION: Converts metadata dictionaries into the packed Index Struct (A5.6).
-3. ATOMIC WRITES: Ensures files are completely written or fail.
+  1. SPEC COMPLIANCE: Enforces the 32-byte Universal Header via binary_utils.
+  2. INDEX GENERATION: Converts metadata dictionaries into the packed Index Struct.
+  3. ATOMIC WRITES: Ensures files are completely written or fail.
+@contract
+  assertions:
+    purity: stateful
+    state_ownership: [filesystem]
+    external_io: [file_write]
 """
 
 import os
 import struct
+import sys
+
+# Ensure imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import binary_utils
 
 # --- HEADERS & MAGIC ---
-# A5.4 Universal Header: magic(8s), ver(H), type(H), w(I), h(I), size(I), res(12x)
-HEADER_FORMAT = '<8sHHIII12x'
-
 MAGIC_BLDG = b'GSALBLDG'
 MAGIC_IDX  = b'GSALIDX_'
 MAGIC_RUBL = b'GSALRUBL'
@@ -34,19 +43,6 @@ VERSION = 1
 # rub_start(I), rub_count(B), pad(3x)
 INDEX_FORMAT = '<IIfffBxHIB3x'
 
-def write_header(f, magic, type_id, width, data_size):
-    """Writes the 32-byte A5 Universal Header."""
-    header = struct.pack(
-        HEADER_FORMAT,
-        magic,
-        VERSION,
-        type_id,
-        width,      # Primary dimension (e.g. vertex count, slot count, building count)
-        0,          # Height (unused for linear buffers)
-        data_size   # Payload size in bytes
-    )
-    f.write(header)
-
 def write_buildings_bin(path, vertex_buffer):
     """
     Writes tiles/{x}_{z}/buildings.bin
@@ -57,11 +53,19 @@ def write_buildings_bin(path, vertex_buffer):
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     
-    # Calculate vertex count based on stride (24 bytes)
+    # Calculate vertex count based on stride (24 bytes for buildings)
+    # Note: VERTEX_STRIDE is 24 defined in geom/meshing.py
     vertex_count = len(vertex_buffer) // 24
     
     with open(path, 'wb') as f:
-        write_header(f, MAGIC_BLDG, TYPE_BLDG, vertex_count, len(vertex_buffer))
+        binary_utils.write_header(
+            f, 
+            MAGIC_BLDG, 
+            VERSION, 
+            TYPE_BLDG, 
+            vertex_count, 
+            len(vertex_buffer)
+        )
         f.write(vertex_buffer)
 
 def write_rubble_bin(path, rubble_buffer):
@@ -74,11 +78,18 @@ def write_rubble_bin(path, rubble_buffer):
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     
-    # Calculate slot count based on stride (20 bytes)
+    # Calculate slot count based on stride (20 bytes for rubble)
     slot_count = len(rubble_buffer) // 20
     
     with open(path, 'wb') as f:
-        write_header(f, MAGIC_RUBL, TYPE_RUBL, slot_count, len(rubble_buffer))
+        binary_utils.write_header(
+            f, 
+            MAGIC_RUBL, 
+            VERSION, 
+            TYPE_RUBL, 
+            slot_count, 
+            len(rubble_buffer)
+        )
         f.write(rubble_buffer)
 
 def write_index_bin(path, index_list):
@@ -111,5 +122,12 @@ def write_index_bin(path, index_list):
         packed_data.extend(entry)
         
     with open(path, 'wb') as f:
-        write_header(f, MAGIC_IDX, TYPE_IDX, len(index_list), len(packed_data))
+        binary_utils.write_header(
+            f, 
+            MAGIC_IDX, 
+            VERSION, 
+            TYPE_IDX, 
+            len(index_list), 
+            len(packed_data)
+        )
         f.write(packed_data)

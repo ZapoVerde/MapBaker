@@ -1,192 +1,231 @@
 """
 @file scripts/bake_assets.py
-@stamp 2025-12-25T17:30:00Z
-@architectural-role Pipeline Orchestrator
-@description The Master Builder. Coordinates the transformation of OSM vectors,
-             satellite imagery, and physics data into the A5 Binary Asset Suite.
-             Supports a 'Test Mode' for rapid validation of the pipeline stack.
+@stamp 2025-12-30T14:40:00+08:00
+@architectural-role Master Orchestrator
+@description The Command Line Interface for the Asset Pipeline.
+             Coordinating Phase 2 (Foundation), Phase 3 (Transient Analysis), 
+             and Phase 4 (Bundling) to produce the final runtime assets.
+             Includes Spatial Indexing for efficient Sparse Baking.
+@core-principles
+  1. SECTOR MATRIX: Processes the theatre in 'Z16 Grid' chunks defined by theatre_lib.
+  2. SPATIAL BINNING: Pre-sorts vectors into grid tiles to avoid O(N^2) intersection checks.
+  3. SPARSE OPTIMIZATION: Only generates bundles for tiles containing Buildings OR Roads.
+@api-declaration
+  - main()
+@contract
+  assertions:
+    purity: stateful
+    state_ownership: [filesystem, memory]
+    external_io: [file_read, file_write, https_apis]
 """
 
 import os
 import sys
-
-# --- PATH CORRECTION ---
-# Ensures 'theatre_lib' and 'baking' package are found regardless of CWD.
-current_dir = os.path.dirname(os.path.abspath(__file__))
-if current_dir not in sys.path:
-    sys.path.append(current_dir)
-
 import argparse
-import time
 import shutil
+import logging
+import math
+
+# Ensure local libs are importable
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
 import theatre_lib as lib
+import fetch_foundation
+from baking import validator, analysis, geometry, rubble, packer, bundler, fetcher
 
-# Import Pipeline Modules
-# Assumes 'scripts/baking/' is a package
-from baking import fetcher, geometry, rubble, packer, stylize, textures
+def world_to_grid(val, half_size, tile_size):
+    """Converts a world meter coordinate to a 0-based grid index."""
+    # World: -Half to +Half. Grid: 0 to 83.
+    # index = floor((val + half) / size)
+    return int(math.floor((val + half_size) / tile_size))
 
-# --- CONFIGURATION ---
-THEATRE_SIZE = 100000.0  # 100km
-TILE_DIVISIONS = 16      # 16x16 Grid
-TILE_SIZE = THEATRE_SIZE / TILE_DIVISIONS # 6250m
-
-def get_tile_bounds(tx, tz):
+def spatial_index_vectors(vectors, grid_divisions, theatre_size):
     """
-    Calculates the local metric bounds (min_x, min_z, max_x, max_z) for a tile.
-    Origin (0,0) is Theatre Center.
-    X+ is East, Z+ is South.
+    Bins vector objects into the Z16 grid.
+    Returns a dict: {(tx, ty): {'buildings': [], 'roads': []}}
     """
-    half = THEATRE_SIZE / 2.0
+    lib.logger.info("   🗂️  Building Spatial Index...")
+    index = {}
     
-    min_x = (tx * TILE_SIZE) - half
-    min_z = (tz * TILE_SIZE) - half
-    max_x = min_x + TILE_SIZE
-    max_z = min_z + TILE_SIZE
+    half = theatre_size / 2.0
+    tile_size = theatre_size / grid_divisions
     
-    return (min_x, min_z, max_x, max_z)
-
-def run_test_suite(manifest, raw_buildings):
-    """
-    Executes the pipeline on a single representative tile (Center Grid).
-    Generates artifacts into '_test_gen' for inspection.
-    """
-    print(f"\n🧪 STARTING TEST SUITE: {manifest['name']}")
-    
-    base_dir = manifest['base_path']
-    test_dir = os.path.join(base_dir, "_test_gen")
-    
-    # 1. Prepare Workspace
-    if os.path.exists(test_dir):
-        shutil.rmtree(test_dir)
-    os.makedirs(test_dir, exist_ok=True)
-    
-    print(f"   📂 Output Directory: {test_dir}")
-
-    # 2. Select Center Tile (8, 8)
-    tx, tz = TILE_DIVISIONS // 2, TILE_DIVISIONS // 2
-    tile_id = f"{tx}_{tz}"
-    bounds = get_tile_bounds(tx, tz)
-    
-    print(f"   🎯 Targeting Center Tile [{tile_id}] Bounds: {bounds}")
-
-    # 3. Run Geometry Pipeline
-    print(f"   ⚙️  Processing Geometry & Destruction...")
-    v_buf, idx_meta = geometry.process_tile(raw_buildings, bounds)
-    
-    if v_buf:
-        # 4. Run Rubble Pipeline
-        r_buf = rubble.generate_rubble(idx_meta)
-        
-        # 5. Pack Binaries
-        packer.write_buildings_bin(os.path.join(test_dir, "buildings.bin"), v_buf)
-        packer.write_index_bin(os.path.join(test_dir, "building_index.bin"), idx_meta)
-        packer.write_rubble_bin(os.path.join(test_dir, "rubble.bin"), r_buf)
-        
-        print(f"      ✅ Generated buildings.bin ({len(v_buf)} bytes)")
-        print(f"      ✅ Generated rubble.bin ({len(r_buf)} bytes)")
-        print(f"      ✅ Generated building_index.bin ({len(idx_meta)} entries)")
-    else:
-        print(f"      ⚠️  No buildings found in center tile. Try a different theatre or check coordinates.")
-
-    # 6. Run Visual Pipeline (Stylize + KTX)
-    print(f"   🎨 Testing Visual Pipeline...")
-    raw_mono = os.path.join(base_dir, "monolith_raw.png")
-    fallback_mono = os.path.join(base_dir, "monolith.jpg")
-    
-    src = raw_mono if os.path.exists(raw_mono) else fallback_mono
-    
-    if os.path.exists(src):
-        # Stylize
-        styled_path = os.path.join(test_dir, "monolith_styled.png")
-        stylize.stylize_monolith(src, styled_path)
-        
-        # Compress
-        ktx_path = os.path.join(test_dir, "monolith.ktx2")
-        success = textures.encode_ktx2(styled_path, ktx_path)
-        if success:
-            print(f"      ✅ Generated monolith.ktx2")
-    else:
-        print(f"      ⚠️  No source monolith (raw/jpg) found. Skipping visuals.")
-
-    print(f"\n✅ TEST COMPLETE. Inspection artifacts in: {test_dir}")
-
-def run_production_build(manifest, raw_buildings):
-    """
-    Executes the full grid processing and asset generation.
-    """
-    print(f"\n🏭 STARTING PRODUCTION BUILD: {manifest['name']}")
-    base_dir = manifest['base_path']
-    
-    # 1. Geometry & Rubble Loop
-    print(f"   ⚙️  Processing Grid ({TILE_DIVISIONS}x{TILE_DIVISIONS})...")
-    
-    total_buildings = 0
-    total_verts = 0
-    
-    for tz in range(TILE_DIVISIONS):
-        sys.stdout.write(f"Row {tz+1:02d}: ")
-        sys.stdout.flush()
-        
-        for tx in range(TILE_DIVISIONS):
-            bounds = get_tile_bounds(tx, tz)
-            tile_id = f"{tx}_{tz}"
+    def add_items(item_list, key):
+        count = 0
+        for item in item_list:
+            # Calculate Bbox of the item
+            xs = [p[0] for p in item['pts']]
+            zs = [p[1] for p in item['pts']]
+            min_x, max_x = min(xs), max(xs)
+            min_z, max_z = min(zs), max(zs)
             
-            # A. Geometry
-            v_buf, idx_meta = geometry.process_tile(raw_buildings, bounds)
+            # Convert to Grid Ranges
+            min_tx = max(0, world_to_grid(min_x, half, tile_size))
+            max_tx = min(grid_divisions - 1, world_to_grid(max_x, half, tile_size))
+            min_ty = max(0, world_to_grid(min_z, half, tile_size))
+            max_ty = min(grid_divisions - 1, world_to_grid(max_z, half, tile_size))
             
-            if not v_buf:
-                sys.stdout.write(".")
-                sys.stdout.flush()
+            # Add to all overlapping tiles
+            for ty in range(min_ty, max_ty + 1):
+                for tx in range(min_tx, max_tx + 1):
+                    if (tx, ty) not in index:
+                        index[(tx, ty)] = {'buildings': [], 'roads': []}
+                    index[(tx, ty)][key].append(item)
+            count += 1
+        return count
+
+    b_count = add_items(vectors.get('buildings', []), 'buildings')
+    r_count = add_items(vectors.get('roads', []), 'roads')
+    
+    lib.logger.info(f"      Mapped {b_count} buildings and {r_count} roads to grid.")
+    return index
+
+def run_pipeline(args):
+    tid = args.theatre_id
+    
+    # 1. Load Manifest & Init Logging
+    try:
+        manifest = lib.load_manifest(tid)
+    except Exception as e:
+        lib.logger.error(f"FATAL: {e}")
+        return
+
+    lib.logger.info(f"🔨 Starting Build Pipeline for '{manifest['name']}' ({tid})")
+    
+    # 2. Gate 1: Math Validation (A13)
+    if not args.skip_math:
+        try:
+            validator.validate_projection_math(manifest['origin']['lat'], manifest['origin']['lon'])
+        except RuntimeError as e:
+            lib.logger.critical(f"🛑 MATH FAILURE: {e}")
+            sys.exit(1)
+
+    # 3. Phase 2: Foundation (A13 Gate 0)
+    fetch_foundation.fetch_foundation(tid, upload=args.upload, validate_math=False)
+
+    # 4. Ingest Vectors
+    lib.logger.info("   📥 Ingesting Vector Data...")
+    raw_vectors = fetcher.fetch_vectors(manifest)
+    
+    # 5. Spatial Indexing
+    grid_size = lib.Z16_GRID_DIVISIONS
+    theatre_size = lib.THEATRE_SIZE_M
+    grid_index = spatial_index_vectors(raw_vectors, grid_size, theatre_size)
+
+    # 6. Determine Workload
+    work_queue = []
+    
+    if args.sector == 'center':
+        center = grid_size // 2
+        # Expand slightly to ensure we hit something
+        rng = range(center - 2, center + 2)
+        for y in rng:
+            for x in rng:
+                work_queue.append((x, y))
+        lib.logger.info(f"   🎯 Target: Center Sector ({len(work_queue)} tiles)")
+        
+    elif args.sector == 'full':
+        for y in range(grid_size):
+            for x in range(grid_size):
+                work_queue.append((x, y))
+        lib.logger.info(f"   🌍 Target: Full Theatre ({len(work_queue)} tiles)")
+        
+    else:
+        try:
+            tx, ty = map(int, args.sector.split('_'))
+            work_queue.append((tx, ty))
+        except ValueError:
+            lib.logger.error("Invalid sector format.")
+            return
+
+    # 7. Execute Loop
+    base_dir = manifest['base_path']
+    bundle_dir = os.path.join(base_dir, "bundles", "composite", "16")
+    os.makedirs(bundle_dir, exist_ok=True)
+    
+    processed_count = 0
+    skipped_count = 0
+    
+    for tx, ty in work_queue:
+        tile_id = f"{tx}_{ty}"
+        pak_path = os.path.join(bundle_dir, f"{tile_id}.pak")
+        
+        # Check Spatial Index for Content
+        tile_vectors = grid_index.get((tx, ty))
+        has_content = tile_vectors is not None and (len(tile_vectors['buildings']) > 0 or len(tile_vectors['roads']) > 0)
+        
+        if not has_content:
+            # Sparse Optimization: Do not generate empty bundles
+            # lib.logger.debug(f"      ∅  Empty sector {tile_id}. Skipping.")
+            skipped_count += 1
+            continue
+
+        # Incremental Skip (File exists check)
+        if not args.force and os.path.exists(pak_path):
+            if args.validate_existing:
+                if validator.validate_binary_header(pak_path, b'GSALVPAK'):
+                    continue
+            else:
                 continue
-                
-            # B. Rubble
-            r_buf = rubble.generate_rubble(idx_meta)
-            
-            # C. Write
-            tile_dir = os.path.join(base_dir, "tiles", tile_id)
-            packer.write_buildings_bin(os.path.join(tile_dir, "buildings.bin"), v_buf)
-            packer.write_index_bin(os.path.join(tile_dir, "building_index.bin"), idx_meta)
-            packer.write_rubble_bin(os.path.join(tile_dir, "rubble.bin"), r_buf)
-            
-            total_buildings += len(idx_meta)
-            total_verts += len(v_buf) // 24
-            sys.stdout.write("█")
-            sys.stdout.flush()
-            
-        sys.stdout.write("\n")
-        
-    print(f"   ✅ Geometry Baked. {total_buildings:,} Buildings / {total_verts:,} Vertices.")
 
-    # 2. Visual Pipeline
-    print(f"   🎨 Processing Textures...")
-    # Stylize (Raw -> PNG)
-    stylize.process_theatre_visuals(base_dir)
-    # Compress (PNG -> KTX2)
-    textures.compress_monolith(base_dir)
+        lib.logger.info(f"   ⚙️  Processing Tile [{tile_id}] (B:{len(tile_vectors['buildings'])}, R:{len(tile_vectors['roads'])})...")
+        
+        # A. Calculate Bounds
+        bounds = lib.get_z16_tile_bounds(tx, ty) 
+        
+        # B. Transient Analysis (Phase 3)
+        # _hm_z18 = analysis.fetch_transient_sector(manifest, bounds)
+        
+        # C. Geometry Processing (Phase 3)
+        temp_tile_dir = os.path.join(base_dir, "temp", tile_id)
+        if os.path.exists(temp_tile_dir): shutil.rmtree(temp_tile_dir)
+        os.makedirs(temp_tile_dir, exist_ok=True)
+        
+        # Clip & Mesh Buildings
+        # Even if 0 buildings, we might run this to produce empty valid binaries for the bundle
+        v_buf, idx_meta = geometry.process_tile(tile_vectors['buildings'], bounds)
+        
+        # D. Asset Generation (Phase 4)
+        # Always write the bins if we decided to bundle this sector
+        packer.write_buildings_bin(os.path.join(temp_tile_dir, "buildings.bin"), v_buf)
+        
+        r_buf = rubble.generate_rubble(idx_meta)
+        packer.write_rubble_bin(os.path.join(temp_tile_dir, "rubble.bin"), r_buf)
+        
+        packer.write_index_bin(os.path.join(temp_tile_dir, "building_index.bin"), idx_meta)
+        
+        # E. Bundle
+        success = bundler.pack_vector_bundle(temp_tile_dir, pak_path)
+        
+        if success:
+            lib.logger.info(f"      📦 Bundled: {os.path.basename(pak_path)}")
+            processed_count += 1
+            if not validator.validate_binary_header(pak_path, b'GSALVPAK'):
+                lib.logger.error(f"      ❌ CORRUPT BUNDLE: {pak_path}")
+                os.remove(pak_path)
+        
+        # F. Cleanup
+        if not args.preserve_transient:
+            shutil.rmtree(temp_tile_dir)
+            
+    lib.logger.info(f"✨ Build Complete. Processed {processed_count} bundles. Skipped {skipped_count} empty sectors.")
 
 def main():
-    parser = argparse.ArgumentParser(description="Grid Salvo Asset Baker")
+    parser = argparse.ArgumentParser(description="Grid Salvo Asset Pipeline (Phase 5)")
     parser.add_argument("theatre_id", help="Theatre ID (e.g., krasnovia_gap)")
-    parser.add_argument("--test", action="store_true", help="Run a single-tile test suite for verification")
     
+    parser.add_argument("--sector", default="center", 
+                        help="Build Scope: 'center', 'full', or 'x_y'")
+    
+    parser.add_argument("--upload", action="store_true", help="Upload results to R2")
+    parser.add_argument("--force", action="store_true", help="Rebuild existing bundles")
+    parser.add_argument("--skip-math", action="store_true", help="Skip Gate 1 math validation")
+    parser.add_argument("--preserve-transient", action="store_true", help="Keep temp files")
+    parser.add_argument("--validate-existing", action="store_true", help="Check integrity")
+
     args = parser.parse_args()
     
-    try:
-        manifest = lib.load_manifest(args.theatre_id)
-    except Exception as e:
-        print(f"❌ FATAL: {e}")
-        return
-
-    # Phase 1: Ingestion (Common to both modes)
-    raw_buildings = fetcher.fetch_buildings(manifest)
-    if not raw_buildings:
-        return
-
-    # Phase 2: Execution
-    if args.test:
-        run_test_suite(manifest, raw_buildings)
-    else:
-        run_production_build(manifest, raw_buildings)
+    run_pipeline(args)
 
 if __name__ == "__main__":
     main()

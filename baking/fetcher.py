@@ -1,14 +1,19 @@
 """
 @file scripts/baking/fetcher.py
-@stamp 2025-12-25T22:30:00Z
+@stamp 2025-12-30T14:30:00+08:00
 @architectural-role Data Ingestion (Pipeline)
 @description Handles the acquisition of raw vector data from OpenStreetMap.
-             Responsible for querying the Overpass API and projecting raw Lat/Lon
-             nodes into the theatre's Game Space (AEQD) coordinate system.
+             Fetches Buildings AND Roads to support sparse baking optimization.
+             Projects raw Lat/Lon nodes into the theatre's Game Space (AEQD).
 @core-principles
-1. RAW INGESTION: Fetches data as-is from OSM. Does not perform triangulation or clipping.
-2. A11 COMPLIANCE: Uses theatre_lib to project directly to Game Space (Z=South).
-3. BOUNDARY CONSISTENCY: Uses centralized bounding box logic to match Foundation assets.
+  1. RAW INGESTION: Fetches data as-is from OSM.
+  2. A11 COMPLIANCE: Uses theatre_lib to project directly to Game Space (Z=South).
+  3. COMPREHENSIVE: Retrieves all vectors needed for collision and emptiness checks.
+@contract
+  assertions:
+    purity: stateful
+    state_ownership: none
+    external_io: [https_apis]
 """
 
 import sys
@@ -18,32 +23,35 @@ import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import theatre_lib as lib
+import network
 
 # --- QUERY CONFIGURATION ---
-# Fetches buildings and relevant tags.
+# Fetches buildings and highways.
 # Timeout is generous (180s) to handle large theatres.
 OVERPASS_QUERY = """
 [out:json][timeout:180];
 (
   way["building"]({s},{w},{n},{e});
   relation["building"]({s},{w},{n},{e});
+  way["highway"~"motorway|trunk|primary|secondary|tertiary|residential|track|service"]({s},{w},{n},{e});
 );
 (._;>;);
 out body;
 """
 
-def fetch_buildings(manifest):
+def fetch_vectors(manifest):
     """
-    Retrieves all building footprints within the theatre bounds from OSM.
+    Retrieves all relevant vector footprints (Buildings, Roads) within the theatre bounds.
     
     Args:
         manifest (dict): The loaded theatre manifest containing bounds and projection data.
         
     Returns:
-        list: A list of dicts, where each dict represents a building with:
-              - 'id': OSM ID (int)
-              - 'pts': List of (x, z) tuples in Game Meters (Z is South+).
-              - 'tags': Dictionary of OSM tags (height, type, etc).
+        dict: A dictionary containing lists of vector objects:
+              {
+                  'buildings': [ { 'id': int, 'pts': [(x,z)...], 'tags': dict }, ... ],
+                  'roads':     [ { 'id': int, 'pts': [(x,z)...], 'tags': dict }, ... ]
+              }
     """
     lib.logger.info(f"📡 Fetching Vector Data for '{manifest['name']}'...")
 
@@ -56,52 +64,72 @@ def fetch_buildings(manifest):
     # 2. Execute Query
     query = OVERPASS_QUERY.format(s=s, w=w, n=n, e=e)
     try:
-        response = lib.query_overpass(query)
+        response = network.query_overpass(query)
     except Exception as err:
         lib.logger.error(f"❌ Extraction Fault: {err}")
-        return []
+        return {'buildings': [], 'roads': []}
 
     # 3. Process Nodes (Project to Game Space)
-    cx, cy = lib.latlon_to_mercator(origin['lat'], origin['lon'])
-    cos_lat = manifest['projection']['cosLat']
+    origin_lat = origin['lat']
+    origin_lon = origin['lon']
     
     node_map = {}
     for el in response['elements']:
         if el['type'] == 'node':
             # Project to Game Space (X=East+, Z=South+)
-            # Uses A11 compliant logic from theatre_lib
-            gx, gz = lib.project_to_game(el['lat'], el['lon'], cx, cy, cos_lat)
+            gx, gz = lib.project_to_game(el['lat'], el['lon'], origin_lat, origin_lon)
             node_map[el['id']] = (gx, gz)
 
-    # 4. Assemble Ways (Polygons)
-    buildings = []
-    skipped = 0
+    # 4. Assemble Ways
+    vectors = {
+        'buildings': [],
+        'roads': []
+    }
+    
+    stats = {'buildings': 0, 'roads': 0, 'skipped': 0}
     
     for el in response['elements']:
         if el['type'] == 'way' and 'nodes' in el:
-            # Resolve coordinates
             pts = []
             valid_way = True
             for nid in el['nodes']:
                 if nid in node_map:
                     pts.append(node_map[nid])
                 else:
-                    # Incomplete geometry (missing nodes in response)
                     valid_way = False
                     break
             
-            if valid_way and len(pts) >= 3:
-                # Close the loop if needed
-                if pts[0] != pts[-1]:
-                    pts.append(pts[0])
+            # Filter degenerate geometry
+            if not valid_way or len(pts) < 2:
+                stats['skipped'] += 1
+                continue
                 
-                buildings.append({
+            tags = el.get('tags', {})
+            
+            # Classify and Store
+            if 'building' in tags:
+                if len(pts) >= 3:
+                    # Ensure buildings are closed loops
+                    if pts[0] != pts[-1]:
+                        pts.append(pts[0])
+                        
+                    vectors['buildings'].append({
+                        'id': el['id'],
+                        'pts': pts,
+                        'tags': tags
+                    })
+                    stats['buildings'] += 1
+                else:
+                    stats['skipped'] += 1
+                    
+            elif 'highway' in tags:
+                # Roads do not need to be closed
+                vectors['roads'].append({
                     'id': el['id'],
                     'pts': pts,
-                    'tags': el.get('tags', {})
+                    'tags': tags
                 })
-            else:
-                skipped += 1
+                stats['roads'] += 1
 
-    lib.logger.info(f"   ✅ Retrieved {len(buildings)} buildings (Skipped {skipped} incomplete/degenerate).")
-    return buildings
+    lib.logger.info(f"   ✅ Retrieved {stats['buildings']} buildings, {stats['roads']} roads (Skipped {stats['skipped']}).")
+    return vectors

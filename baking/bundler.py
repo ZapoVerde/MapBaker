@@ -1,40 +1,58 @@
 """
 @file scripts/baking/bundler.py
-@stamp 2025-12-25T16:00:00Z
+@stamp 2025-12-29T18:10:00+08:00
 @architectural-role Asset Bundler
 @description Implements the A10 Storage Specification. Packs loose tile assets
-             into optimized binary bundles to minimize R2 Class A operations.
-             Handles 'GSALPAK' (Satellite Grid) and 'GSALVPAK' (Named Blobs).
+             into optimized binary bundles.
+             Refactored to use 'binary_utils' and the 32-byte Universal Header (A2),
+             replacing the legacy 64-byte header format.
 @core-principles
-1. COST OPTIMIZATION: Reduces file count by ~93% to save API costs.
-2. SPATIAL LOCALITY: Groups assets commonly accessed together (e.g. vector layers).
-3. HEADER ALIGNMENT: Ensures headers are padded and aligned for efficient reading.
+  1. COST OPTIMIZATION: Reduces file count by ~93% to save API costs.
+  2. UNIVERSAL COMPLIANCE: Uses binary_utils for header generation (A2).
+  3. SPATIAL LOCALITY: Groups assets commonly accessed together.
+@contract
+  assertions:
+    purity: stateful
+    state_ownership: [filesystem]
+    external_io: [file_read, file_write]
 """
 
 import os
 import struct
+import sys
+
+# Ensure imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import binary_utils
 
 # --- CONSTANTS ---
 
-# 1. GSALPAK (Satellite Grid Bundle)
-# Header: magic(8s), ver(H), tile_count(H), res(I) = 16 bytes
-PAK_HEADER_FMT = '<8sHHI'
-PAK_MAGIC = b'GSALPAK\x00'
-PAK_VERSION = 1
-# Index Entry: lx(B), ly(B), res(H), offset(I), length(I) = 12 bytes
-PAK_INDEX_FMT = '<BBHII'
+# Magic Bytes
+PAK_MAGIC = b'GSALPAK\x00' # Satellite
+VPAK_MAGIC = b'GSALVPAK'  # Vector
 
-# 2. GSALVPAK (Vector Blob Bundle)
-# Header: magic(8s), ver(H), blob_count(H), res(I) = 16 bytes
-VPAK_HEADER_FMT = '<8sHHI'
-VPAK_MAGIC = b'GSALVPAK'
-VPAK_VERSION = 1
-# Blob Entry: name(32s), offset(I), length(I), res(8x) = 48 bytes
+# Type IDs (arbitrary unique IDs for the engine)
+TYPE_PAK = 10
+TYPE_VPAK = 11
+
+VERSION = 1
+
+# Index Formats
+# 1. GSALPAK Index Entry (Satellite Grid)
+# lx(B), ly(B), res(H), offset(I), length(I) = 12 bytes
+PAK_INDEX_FMT = '<BBHII'
+PAK_INDEX_STRIDE = 12
+
+# 2. GSALVPAK Blob Entry (Named Vector Blobs)
+# name(32s), offset(I), length(I), res(8x) = 48 bytes
 VPAK_BLOB_FMT = '<32sII8x'
+VPAK_BLOB_STRIDE = 48
 
 def pack_vector_bundle(tile_dir, output_path):
     """
     Packs buildings.bin, rubble.bin, and building_index.bin into a single .pak file.
+    Uses A2 Universal Header.
     
     Args:
         tile_dir (str): Directory containing the loose .bin files.
@@ -59,16 +77,28 @@ def pack_vector_bundle(tile_dir, output_path):
         
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     
-    # 2. Calculate Offsets
-    # Header (16) + Index Entries (48 * N)
-    data_offset = 16 + (48 * len(blobs))
+    # 2. Calculate Sizes
+    count = len(blobs)
+    index_size = count * VPAK_BLOB_STRIDE
+    data_size = sum(len(b['data']) for b in blobs)
+    total_payload_size = index_size + data_size
     
     with open(output_path, 'wb') as f:
-        # 3. Write Header
-        f.write(struct.pack(VPAK_HEADER_FMT, VPAK_MAGIC, VPAK_VERSION, len(blobs), 0))
+        # 3. Write Universal Header (32 bytes)
+        binary_utils.write_header(
+            f,
+            VPAK_MAGIC,
+            VERSION,
+            TYPE_VPAK,
+            count,
+            total_payload_size
+        )
         
         # 4. Write Index
-        current_offset = data_offset
+        # Offsets are relative to the START of the file (Header + Index + Data)
+        # Header is 32 bytes.
+        current_offset = 32 + index_size
+        
         for blob in blobs:
             f.write(struct.pack(
                 VPAK_BLOB_FMT,
@@ -88,13 +118,7 @@ def pack_satellite_bundle(base_dir, zoom, bx, by, output_path):
     """
     Packs 16 Z-level tiles (4x4 grid) into a single bundle.
     Formula: Parent bundle (BX, BY) contains children (BX*4 + x, BY*4 + y)
-    
-    Args:
-        base_dir (str): Root of the tile tree (e.g. .../tiles/satellite/17)
-        zoom (int): The source zoom level (e.g. 17).
-        bx (int): Bundle X coordinate.
-        by (int): Bundle Y coordinate.
-        output_path (str): Destination.
+    Uses A2 Universal Header.
     """
     tiles = []
     
@@ -105,7 +129,7 @@ def pack_satellite_bundle(base_dir, zoom, bx, by, output_path):
             ty = by * 4 + ly
             
             # Construct path (standard XYZ layout)
-            tile_path = os.path.join(base_dir, str(tx), f"{ty}.jpg")
+            tile_path = os.path.join(base_dir, str(tx), f"{ty}.jpg") # Assuming jpg/png source
             
             if os.path.exists(tile_path):
                 with open(tile_path, 'rb') as f:
@@ -120,19 +144,33 @@ def pack_satellite_bundle(base_dir, zoom, bx, by, output_path):
         
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     
-    # Header (16) + Index (16 entries * 12 bytes = 192) = 208 bytes
-    # We pre-allocate slots for all 16 potential tiles, even if missing
-    data_offset = 208
+    # Header (32)
+    # Index: We stick to 16 slots fixed for the grid, or dynamic?
+    # Spec A10 originally said 16 slots. A2 Header 'Count' implies active items.
+    # Let's write 16 slots to map the 4x4 grid deterministically.
+    slot_count = 16
+    index_size = slot_count * PAK_INDEX_STRIDE
+    
+    # Calculate payload size (Index + Data)
+    data_size = sum(len(t['data']) for t in tiles)
+    total_payload_size = index_size + data_size
     
     with open(output_path, 'wb') as f:
-        # Write Header (Fixed tile_count of 16 for alignment simplicity in shader/worker)
-        f.write(struct.pack(PAK_HEADER_FMT, PAK_MAGIC, PAK_VERSION, 16, 0))
+        # Write Header
+        binary_utils.write_header(
+            f,
+            PAK_MAGIC,
+            VERSION,
+            TYPE_PAK,
+            slot_count,
+            total_payload_size
+        )
         
-        # Calculate offsets first
-        current_offset = data_offset
+        # Calculate offsets
+        current_offset = 32 + index_size
         tile_map = {(t['lx'], t['ly']): t for t in tiles}
         
-        # Write 16 Index Entries (Row Major: 0,0 -> 1,0 ...)
+        # Write 16 Index Entries (Row Major)
         for ly in range(4):
             for lx in range(4):
                 if (lx, ly) in tile_map:
@@ -144,7 +182,7 @@ def pack_satellite_bundle(base_dir, zoom, bx, by, output_path):
                     # Empty slot
                     f.write(struct.pack(PAK_INDEX_FMT, lx, ly, 0, 0, 0))
         
-        # Write Data
+        # Write Data (only for existing tiles)
         for ly in range(4):
             for lx in range(4):
                 if (lx, ly) in tile_map:
