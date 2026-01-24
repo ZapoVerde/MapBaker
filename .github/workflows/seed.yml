@@ -40,5 +40,5 @@ jobs:
           FLAGS="--upload"
           if [[ "${{ inputs.force }}" == "true" ]]; then FLAGS="$FLAGS --no-download"; fi
           
-          # This runs fetch_foundation directly with the upload flag
-          python scripts/fetch_foundation.py fetch ${{ inputs.theatre_id }} $FLAGS
+          # FIXED: Removed 'scripts/' prefix. File is at root in this repo.
+          python fetch_foundation.py fetch ${{ inputs.theatre_id }} $FLAGS
