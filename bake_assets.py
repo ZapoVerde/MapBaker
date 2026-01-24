@@ -1,6 +1,6 @@
 """
 @file bake_assets.py
-@stamp 2026-01-24T13:00:00Z
+@stamp 2026-01-24T21:00:00Z
 @architectural-role Master Orchestrator
 @description The Command Line Interface for the Asset Pipeline.
              Coordinates Phase 2 (Foundation), Phase 3 (Transient Analysis), 
@@ -10,7 +10,7 @@
   1. ORCHESTRATION ONLY: This file directs traffic; it does not contain business logic.
   2. MODULARITY: Relies on workload.py, inventory.py, and spatial.py for core algorithms.
   3. SPEC COMPLIANCE: Enforces A13 build protocols via the workload manager.
-  4. CI RESILIENCE: Auto-hydrates manifest from source if missing in runtime (Ephemeral Build).
+  4. CI RESILIENCE: Auto-hydrates manifest from source 'manifest.json' if missing in runtime.
 @api-declaration
   - main()
 @contract
@@ -50,13 +50,18 @@ def ensure_manifest_exists(tid):
     if os.path.exists(runtime_path):
         return # Already exists (Local dev or previously fetched)
 
-    source_path = os.path.join("data", "manifests", f"{tid}.json")
+    # CHANGE: Always look for 'manifest.json' in the source folder.
+    # We do not use the ID in the filename anymore.
+    filename = "manifest.json"
     
-    # Handle case where script is running from root vs inside scripts/
-    # In CI (repo root), path is data/manifests. 
-    # If source path missing, check if we need to prefix with scripts/ (Locally running from root)
+    # Priority 1: CI Environment / Repo Root
+    # Path: ./data/manifests/manifest.json
+    source_path = os.path.join("data", "manifests", filename)
+    
+    # Priority 2: Local Environment (running from project root)
+    # Path: ./scripts/data/manifests/manifest.json
     if not os.path.exists(source_path):
-        alt_source = os.path.join("scripts", "data", "manifests", f"{tid}.json")
+        alt_source = os.path.join("scripts", "data", "manifests", filename)
         if os.path.exists(alt_source):
             source_path = alt_source
         else:

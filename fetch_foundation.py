@@ -1,11 +1,11 @@
 """
 @file scripts/fetch_foundation.py
-@stamp 2026-01-24T20:30:00Z
+@stamp 2026-01-24T21:30:00Z
 @architectural-role Orchestrator (Phase 2)
 @description The Master Ingestion Script for 'Level 0' assets.
-             Updated to include 'save' command for Runtime -> Source synchronization.
+             Updated to enforce 'manifest.json' as the singleton source filename.
 @core-principles
-  1. MANIFEST AS SOURCE: The definition lives in data/manifests/ (Version Controlled).
+  1. MANIFEST AS SOURCE: The definition lives in data/manifests/manifest.json.
   2. EPHEMERAL HYDRATION: Can rebuild the 'public' runtime structure from scratch in CI.
   3. PATH AGNOSTIC: Works whether CWD is the Repo Root (CI) or Project Root (Local).
 @api-declaration
@@ -33,20 +33,21 @@ import theatre_lib as lib
 import uploader
 import config
 
-def get_source_manifest_path(tid):
+def get_source_manifest_path():
     """
-    Locates the source manifest JSON, handling both Local and CI directory structures.
+    Locates the source manifest JSON path.
+    We assume a Single-Theatre Repository structure where the source is always 'manifest.json'.
     """
-    filename = f"{tid}.json"
+    filename = "manifest.json"
     
     # Priority 1: CI Environment (Repo Root is 'scripts' content)
-    # Path: ./data/manifests/krasnovia_gap.json
+    # Path: ./data/manifests/manifest.json
     p1 = os.path.join("data", "manifests", filename)
     if os.path.exists(p1) or os.path.isdir(os.path.dirname(p1)):
         return p1
         
     # Priority 2: Local Environment (Repo is subfolder 'scripts')
-    # Path: ./scripts/data/manifests/krasnovia_gap.json
+    # Path: ./scripts/data/manifests/manifest.json
     p2 = os.path.join("scripts", "data", "manifests", filename)
     if os.path.exists(p2) or os.path.isdir(os.path.dirname(p2)):
         return p2
@@ -66,11 +67,11 @@ def save_manifest(tid):
         return
 
     # 2. Locate Source (Destination for this operation)
-    source_path = get_source_manifest_path(tid)
+    source_path = get_source_manifest_path()
     
-    # If source doesn't exist yet, default to local structure
+    # If source doesn't exist yet (and get_source returned None), default to local structure
     if not source_path:
-        source_path = os.path.join("scripts", "data", "manifests", f"{tid}.json")
+        source_path = os.path.join("scripts", "data", "manifests", "manifest.json")
 
     # 3. Copy
     try:
@@ -89,12 +90,12 @@ def restore_manifest(tid):
     from version control to the runtime 'public' folder.
     """
     # 1. Locate Source
-    source_path = get_source_manifest_path(tid)
+    source_path = get_source_manifest_path()
     
     if not source_path or not os.path.exists(source_path):
-        lib.logger.error(f"❌ Source manifest not found for '{tid}' in data/ or scripts/data/")
+        lib.logger.error(f"❌ Source manifest not found in data/ or scripts/data/")
         # In CI, we crash. In local, we might just be setting up.
-        raise FileNotFoundError(f"Source manifest missing for {tid}")
+        raise FileNotFoundError(f"Source manifest missing")
         
     # 2. Prepare Destination
     # Runtime expects: public/assets/theatres/{tid}/manifest.json
@@ -109,7 +110,7 @@ def restore_manifest(tid):
 def init_theatre(tid, name, lat, lon, force=False):
     """
     Bootstraps the theatre directory and generates the Primary Source of Truth (PSOT) manifest.
-    Also saves a copy to data/manifests/ for version control.
+    Also saves a copy to data/manifests/manifest.json.
     """
     base_path = os.path.join("public", "assets", "theatres", tid)
     
@@ -151,8 +152,8 @@ def init_theatre(tid, name, lat, lon, force=False):
     with open(manifest_path, 'w') as f:
         json.dump(manifest, f, indent=2)
         
-    # Write to Source (Version Control)
-    source_path = os.path.join(source_dir, f"{tid}.json")
+    # Write to Source (Version Control) - Always 'manifest.json'
+    source_path = os.path.join(source_dir, "manifest.json")
     with open(source_path, 'w') as f:
         json.dump(manifest, f, indent=2)
     
