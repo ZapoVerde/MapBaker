@@ -51,7 +51,7 @@ jobs:
         run: sudo apt-get install -y pngquant libgl1
 
       - name: Install Python Dependencies
-        run: pip install -r scripts/requirements.txt
+        run: pip install -r requirements.txt
         
       - name: Bake Tile (Shard ${{ matrix.shard }})
         env:
@@ -63,10 +63,8 @@ jobs:
           FLAGS=""
           if [[ "${{ inputs.force }}" == "true" ]]; then FLAGS="$FLAGS --force"; fi
           if [[ "${{ inputs.upload }}" == "true" ]]; then FLAGS="$FLAGS --upload"; fi
-          
-          # Use --sector center to limit scope to 16 tiles
-          # Use --shard-id/count to pick exactly 1 of those tiles
-          python scripts/bake_assets.py ${{ inputs.theatre_id }} \
+
+          python bake_assets.py ${{ inputs.theatre_id }} \
             --sector center \
             --shard-id ${{ matrix.shard }} \
             --shard-count 16 \
@@ -99,7 +97,7 @@ jobs:
         run: sudo apt-get install -y pngquant libgl1
         
       - name: Install Dependencies
-        run: pip install -r scripts/requirements.txt
+        run: pip install -r requirements.txt
         
       - name: Run Shard ${{ matrix.shard }}
         env:
@@ -112,8 +110,7 @@ jobs:
           if [[ "${{ inputs.force }}" == "true" ]]; then FLAGS="$FLAGS --force"; fi
           if [[ "${{ inputs.upload }}" == "true" ]]; then FLAGS="$FLAGS --upload"; fi
           
-          # Full theatre, split 20 ways
-          python scripts/bake_assets.py ${{ inputs.theatre_id }} \
+          python bake_assets.py ${{ inputs.theatre_id }} \
             --shard-id ${{ matrix.shard }} \
             --shard-count 20 \
             --check-cloud \
