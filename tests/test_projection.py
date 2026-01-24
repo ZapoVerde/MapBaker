@@ -1,6 +1,6 @@
 """
 @file scripts/tests/test_projection.py
-@stamp 2025-12-29T14:15:00+08:00
+@stamp 2026-01-24T12:00:00Z
 @test-target scripts/theatre_lib.py
 @description Unit test suite implementing the 'Golden Coordinate' check.
              Verifies that Python projection logic matches manual A11 calculations 

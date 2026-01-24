@@ -1,14 +1,22 @@
 """
 @file scripts/baking/geom/meshing.py
-@stamp 2025-12-24T22:30:00Z
+@stamp 2026-01-24T14:40:00Z
 @architectural-role Geometry Sub-System
 @description Handles the mathematical generation of 3D building geometry.
              Responsible for polygon triangulation, wall extrusion, normal vector
              calculation, and binary vertex packing.
 @core-principles
-1. ROBUST TESSELLATION: Uses mapbox_earcut to handle complex polygons with holes.
-2. CORRECT WINDING: Enforces Counter-Clockwise (CCW) winding for correct normal generation.
-3. BINARY PACKING: Directly produces byte-aligned data matching the A5 GPU spec.
+  1. ROBUST TESSELLATION: Uses mapbox_earcut to handle complex polygons with holes.
+  2. CORRECT WINDING: Enforces Counter-Clockwise (CCW) winding for correct normal generation.
+  3. BINARY PACKING: Directly produces byte-aligned data matching the A5 GPU spec.
+  4. FAIL LOUD: Errors in triangulation must bubble up for debugging.
+@api-declaration
+  - generate_mesh(polygon, height, b_type, b_id, sector_grid_params) -> list[bytes]
+@contract
+  assertions:
+    purity: pure
+    state_ownership: none
+    external_io: none
 """
 
 import math
@@ -50,27 +58,35 @@ def generate_mesh(polygon, height, b_type, b_id, sector_grid_params):
     
     # Flatten for Earcut [x0, y0, x1, y1...]
     flat_coords = []
-    hole_indices = []
+    ring_ends = [] # CHANGED: The binding expects Ring End Indices, not Hole Starts.
     
     for ring in rings:
-        if len(flat_coords) > 0:
-            hole_indices.append(len(flat_coords) // 2)
         for pt in ring:
             flat_coords.extend([pt[0], pt[1]])
+        
+        # Record the cumulative vertex count (index where this ring ends)
+        # len(flat_coords) is total floats. Divide by 2 to get vertex count.
+        ring_ends.append(len(flat_coords) // 2)
             
     # 2. Triangulate Caps (Roof & Floor)
-    try:
-        # dim=2 because inputs are X, Z (2D plane)
-        tri_indices = earcut.triangulate_float32(np.array(flat_coords), np.array(hole_indices), 2)
-    except Exception:
-        return []
+    # Ensure C-Contiguous layout and correct types for the C-binding.
+    # mapbox_earcut expects:
+    # arg0: ndarray[dtype=float32, shape=(*, 2)]
+    # arg1: ndarray[dtype=uint32, shape=(*)] containing END INDICES of each ring
+    verts_arr = np.ascontiguousarray(np.array(flat_coords, dtype=np.float32).reshape(-1, 2))
+    ends_arr = np.ascontiguousarray(np.array(ring_ends, dtype=np.uint32))
+    
+    tri_indices = earcut.triangulate_float32(verts_arr, ends_arr)
 
     # --- Helper: Binary Packer ---
     def add_vert(x, z, y, nx, nz):
         # Calculate Sector ID (0-63) relative to the building's own bounding box
-        # This allows destruction to be localized to 1/64th of the building
-        sx = int(((x - sector_grid_params[0]) / sector_grid_params[2]) * 8)
-        sz = int(((z - sector_grid_params[1]) / sector_grid_params[3]) * 8)
+        safe_w = sector_grid_params[2] if sector_grid_params[2] > 0 else 1.0
+        safe_d = sector_grid_params[3] if sector_grid_params[3] > 0 else 1.0
+        
+        sx = int(((x - sector_grid_params[0]) / safe_w) * 8)
+        sz = int(((z - sector_grid_params[1]) / safe_d) * 8)
+        
         sx = max(0, min(7, sx))
         sz = max(0, min(7, sz))
         sector = sz * 8 + sx
@@ -104,18 +120,8 @@ def generate_mesh(polygon, height, b_type, b_id, sector_grid_params):
             dx = p2[0] - p1[0]
             dz = p2[1] - p1[1]
             
-            # Normal Calculation (CCW Winding in X-Z Plane)
-            # Edge: (dx, dz). Up: (0, 1).
-            # Cross Product Logic: Rotate 90 degrees Counter-Clockwise.
-            # (x, y) -> (-y, x) 
-            # Normal = (-dz, dx)
-            
-            # Wait, previously we established:
+            # Normal Logic:
             # If Edge is (1, 0) [East], Normal is (0, -1) [North/Negative Z].
-            # Rot -90 deg (CW) is (y, -x) -> (0, -1).
-            # Let's stick to the corrected logic from the previous validation step:
-            # nx = dz, nz = -dx
-            
             nx = dz
             nz = -dx
             

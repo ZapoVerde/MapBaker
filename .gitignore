@@ -1,0 +1,101 @@
+# @file .gitignore
+# @stamp 2026-01-24T10:20:00Z
+# @architectural-role Repository Configuration
+# @description Defines exclusion rules for the Grid Salvo Baker repository.
+#              Ensures secrets, large binary assets, and temporary build artifacts
+#              are strictly excluded from version control.
+
+# ------------------------------------------------------------------------------
+# PYTHON FUNDAMENTALS
+# ------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# ------------------------------------------------------------------------------
+# VIRTUAL ENVIRONMENTS
+# ------------------------------------------------------------------------------
+venv/
+env/
+ENV/
+.venv/
+
+# ------------------------------------------------------------------------------
+# ENVIRONMENT & SECRETS
+# ------------------------------------------------------------------------------
+# Critical: Never commit R2 credentials or AWS keys
+.env
+.env.local
+.env.*
+
+# ------------------------------------------------------------------------------
+# IDE & OS
+# ------------------------------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ------------------------------------------------------------------------------
+# PIPELINE RUNTIME ARTIFACTS
+# ------------------------------------------------------------------------------
+# Network caching from network.py
+.cache/
+
+# Logs from theatre_lib.py
+*.log
+pipeline.log
+
+# Temporary directories used during baking (bake_assets.py)
+temp/
+
+# Debug dump directories (inspect_asset.py)
+*_dump/
+
+# ------------------------------------------------------------------------------
+# GENERATED ASSETS
+# ------------------------------------------------------------------------------
+# We exclude the actual generated theatre data as it belongs in R2 storage.
+# We keep the directory structure for convenience.
+
+# Exclude generated theatre contents
+public/assets/theatres/*
+
+# Exception: Keep gitkeep to preserve folder structure if needed
+!public/assets/theatres/.gitkeep
+
+# Exclude extracted/downloaded common vectors (if any)
+public/assets/common/vectors/*
+!public/assets/common/vectors/.gitkeep
+
+# Exclude generated masks (templates are okay, but generated binaries are not)
+public/assets/common/masks/*.bin
+public/assets/common/masks/*.png
+
+# ------------------------------------------------------------------------------
+# TESTING & QA
+# ------------------------------------------------------------------------------
+.pytest_cache/
+.coverage
+htmlcov/

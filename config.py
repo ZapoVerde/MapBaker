@@ -1,11 +1,9 @@
 """
 @file scripts/config.py
-@stamp 2026-01-23T23:50:00+08:00
+@stamp 2026-01-24T00:15:00+08:00
 @architectural-role Configuration
 @description Centralized engine-wide constants.
-             Updated NLCD Thresholds to distinctively separate Water from Forest.
-             NLCD Class 11 (Water) is Blue (~120 Hue).
-             NLCD Class 41-43 (Forest) is Green (~60 Hue).
+             Updated to include explicit WETLANDS classification to render mudflats/salt marshes.
 @core-principles
   1. SINGLE SOURCE OF TRUTH: Defines visuals, logic, and game balance constants.
   2. NLCD AUTHORITY: Uses pixel data for Ocean/Water definition instead of vectors.
@@ -75,32 +73,36 @@ PALETTE = {
     'FARMLAND_GOLD':  (210, 195, 140),
     'URBAN_GREY':     (140, 140, 150),
     'WATER_BLUE':     (141, 168, 196),
+    'MUD_BROWN':      (95, 90, 80),    # New: Salt marsh / Mud flats
     'ROAD_GREY':      (80, 80, 80),
     'INK_BLACK':      (0, 0, 0),
 }
 
 # --- NLCD CLASSIFICATION THRESHOLDS (OpenCV HSV) ---
 # OpenCV H: 0-179, S: 0-255, V: 0-255
-# Green ~ 60, Blue ~ 120, Yellow ~ 30, Red ~ 0/180
 NLCD_THRESHOLDS = {
     'WATER': {
-        # Blue (NLCD 11 Open Water + 90/95 Wetlands)
-        'LOWER': np.array([95, 40, 40]),
+        # Deep Blue (NLCD 11) - Shifted up to exclude Cyan
+        'LOWER': np.array([103, 40, 40]),
         'UPPER': np.array([145, 255, 255])
     },
+    'WETLAND': {
+        # Cyan/Teal (NLCD 90/95) - The Mud Flats
+        'LOWER': np.array([85, 20, 20]),
+        'UPPER': np.array([102, 255, 255])
+    },
     'FOREST': {
-        # Green (NLCD 41/42/43 Deciduous/Evergreen/Mixed)
-        # Tightened to exclude Blue (Water) and Yellow (Farm)
+        # Green (NLCD 41-43)
         'LOWER': np.array([35, 20, 20]),
-        'UPPER': np.array([90, 255, 255])
+        'UPPER': np.array([84, 255, 255])
     },
     'FARMLAND': {
-        # Yellow/Orange (NLCD 81/82 Pasture/Crops)
+        # Yellow/Orange (NLCD 81/82)
         'LOWER': np.array([15, 20, 20]),
         'UPPER': np.array([34, 255, 255])
     },
     'URBAN': {
-        # Red/Pink (NLCD 21-24 Developed)
+        # Red/Pink (NLCD 21-24)
         'LOWER_A': np.array([0, 10, 20]),
         'UPPER_A': np.array([14, 255, 255]),
         'LOWER_B': np.array([150, 10, 20]),

@@ -1,9 +1,10 @@
 /**
  * @file scripts/rebuild_commands.md
- * @stamp 2025-12-30T15:45:00+08:00
+ * @stamp 2026-01-24T17:15:00Z
  * @architectural-role Documentation (Build Ops)
- * @description Authoritative guide for the Grid Salvo Asset Pipeline (v4.2).
+ * @description Authoritative guide for the Grid Salvo Asset Pipeline (v4.3).
  *              Covers the "Iron Core" architecture, Foundation fetching, Asset Baking, and Debugging.
+ *              Updated to include Production Modulo Sharding commands.
  * @contract
  *   assertions:
  *     purity: pure
@@ -11,7 +12,7 @@
  *     external_io: none
  */
 
-# THEATRE BUILD PIPELINE COMMANDS (v4.2)
+# THEATRE BUILD PIPELINE COMMANDS (v4.3)
 
 This document defines the operational commands for generating and maintaining Grid Salvo theatres. The pipeline utilizes a **"Phase 0" Gatekeeper** architecture, ensuring mathematical precision before heavy processing begins.
 
@@ -59,29 +60,31 @@ The main loop. Processes vector data, performs transient terrain analysis, and g
 
 **Command:** `scripts/bake_assets.py`
 
-#### The "Golden Square" (Fast Iteration)
-Bakes only the central ~5km x 5km sector (Center ±2 grid tiles). Ideal for testing code changes.
+#### Option A: The "Golden Square" (Fast Iteration)
+Bakes only the central ~5km x 5km sector (Center ±2 grid tiles). Ideal for testing code changes locally.
 ```bash
 python scripts/bake_assets.py krasnovia_gap --sector center
 ```
 
-#### Full Theatre Build
-Bakes the entire 100km x 100km grid (84x84 tiles).
+#### Option B: Distributed Production Build (Modulo Sharding)
+To bake the full 100km theatre using multiple workers (e.g., CI Runners).
+The map is split into `N` logical shards. Each worker processes `1/N` of the tiles, distributed evenly across the map to balance load.
+
+**Worker 1 of 20:**
 ```bash
-python scripts/bake_assets.py krasnovia_gap --sector full
+python scripts/bake_assets.py krasnovia_gap --shard-id 0 --shard-count 20 --upload --check-cloud
 ```
 
-#### Single Tile Debug
-Bakes a specific Z16 grid tile (Column_Row). Useful for fixing a specific glitch.
+**Worker 20 of 20:**
 ```bash
-python scripts/bake_assets.py krasnovia_gap --sector 42_42 --preserve-transient
+python scripts/bake_assets.py krasnovia_gap --shard-id 19 --shard-count 20 --upload --check-cloud
 ```
 
 **Flags:**
 *   `--force`: Overwrites existing `.pak` bundles. (Default: Skips existing).
 *   `--upload`: Uploads bundles to R2 after generation.
-*   `--preserve-transient`: Keeps the intermediate `temp/{tile_id}/` folder (Buildings.bin, Rubble.bin) for inspection instead of deleting it.
-*   `--validate-existing`: If skipping a file, reads its header to ensure it isn't corrupt.
+*   `--check-cloud`: Queries R2 before starting to skip tiles that are already uploaded (Stateless Resume).
+*   `--preserve-transient`: Keeps the intermediate `temp/{tile_id}/` folder for inspection.
 
 ---
 
@@ -94,7 +97,7 @@ Verifies that the generated binary assets comply with the **Spec A2 Universal He
 python scripts/verify_assets.py krasnovia_gap
 ```
 *   Scans Global Assets (`heightmap_global.bin`).
-*   Samples 5 random bundles from the output directory to check header alignment and file size consistency.
+*   Samples 5 random bundles from the output directory to check header alignment.
 
 ---
 
@@ -107,16 +110,12 @@ To look inside the opaque binary bundles (`.pak`) or heightmaps (`.bin`).
 Prints the files contained within a bundle, their offsets, and sizes.
 ```bash
 python scripts/debug/inspect_asset.py public/assets/theatres/krasnovia_gap/bundles/composite/16/42_42.pak
-
-python scripts/debug/inspect_asset.py public/assets/theatres/krasnovia_test/bundles/composite/16/42_42.pak
 ```
 
 #### Extract Contents
 Dumps the internal files (e.g., `buildings.bin`, `rubble.bin`) to a folder named `_dump` for manual inspection.
 ```bash
 python scripts/debug/inspect_asset.py public/assets/theatres/krasnovia_gap/bundles/composite/16/42_42.pak --extract
-
-python scripts/debug/inspect_asset.py public/assets/theatres/krasnovia_test/bundles/composite/16/42_42.pak --extract
 ```
 
 ---

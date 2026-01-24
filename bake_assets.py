@@ -1,16 +1,15 @@
 """
-@file scripts/bake_assets.py
-@stamp 2026-01-23T19:00:00+08:00
+@file bake_assets.py
+@stamp 2026-01-24T11:45:00Z
 @architectural-role Master Orchestrator
 @description The Command Line Interface for the Asset Pipeline.
-             Coordinating Phase 2 (Foundation), Phase 3 (Transient Analysis), 
+             Coordinates Phase 2 (Foundation), Phase 3 (Transient Analysis), 
              and Phase 4 (Bundling) to produce the final runtime assets.
-             Updated to support Composite Bundling (Visuals + Physics + Vectors).
+             Supports 'Modulo Sharding' for balanced distributed builds.
 @core-principles
-  1. COMPOSITE PIPELINE: Generates Visuals (WebP), Physics (Bin), and Vectors (VPAK) per tile.
-  2. DATA FUSION: Injects Global NLCD data into local tile rendering for continuity.
-  3. SPEC COMPLIANCE: Produces GSALPAK bundles matching Spec A10.
-  4. STATELESS AWARENESS: Can check R2 for existing assets to support CI/CD runners.
+  1. ORCHESTRATION ONLY: This file directs traffic; it does not contain business logic.
+  2. MODULARITY: Relies on workload.py, inventory.py, and spatial.py for core algorithms.
+  3. SPEC COMPLIANCE: Enforces A13 build protocols via the workload manager.
 @api-declaration
   - main()
 @contract
@@ -24,7 +23,6 @@ import os
 import sys
 import argparse
 import shutil
-import math
 import numpy as np
 from PIL import Image
 
@@ -34,87 +32,10 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import theatre_lib as lib
 import fetch_foundation
 import uploader
-import config
-from baking import validator, geometry, rubble, packer, bundler, fetcher, visuals
-
-def world_to_grid(val, half_size, tile_size):
-    """Converts a world meter coordinate to a 0-based grid index."""
-    return int(math.floor((val + half_size) / tile_size))
-
-def spatial_index_vectors(vectors, grid_divisions, theatre_size):
-    """
-    Bins vector objects into the Z16 grid.
-    Returns a dict: {(tx, ty): {'buildings': [], 'roads': [], 'vegetation': []}}
-    """
-    lib.logger.info("   🗂️  Building Spatial Index...")
-    index = {}
-    
-    half = theatre_size / 2.0
-    tile_size = theatre_size / grid_divisions
-    
-    def add_items(item_list, key):
-        count = 0
-        for item in item_list:
-            # Calculate Bbox of the item
-            xs = [p[0] for p in item['pts']]
-            zs = [p[1] for p in item['pts']]
-            min_x, max_x = min(xs), max(xs)
-            min_z, max_z = min(zs), max(zs)
-            
-            # Convert to Grid Ranges
-            min_tx = max(0, world_to_grid(min_x, half, tile_size))
-            max_tx = min(grid_divisions - 1, world_to_grid(max_x, half, tile_size))
-            min_ty = max(0, world_to_grid(min_z, half, tile_size))
-            max_ty = min(grid_divisions - 1, world_to_grid(max_z, half, tile_size))
-            
-            # Add to all overlapping tiles
-            for ty in range(min_ty, max_ty + 1):
-                for tx in range(min_tx, max_tx + 1):
-                    if (tx, ty) not in index:
-                        index[(tx, ty)] = {'buildings': [], 'roads': [], 'vegetation': []}
-                    index[(tx, ty)][key].append(item)
-            count += 1
-        return count
-
-    b_count = add_items(vectors.get('buildings', []), 'buildings')
-    r_count = add_items(vectors.get('roads', []), 'roads')
-    v_count = add_items(vectors.get('vegetation', []), 'vegetation')
-    
-    lib.logger.info(f"      Mapped {b_count} buildings, {v_count} veg, {r_count} roads to grid.")
-    return index
-
-def get_remote_bundle_list(tid):
-    """
-    Fetches the list of existing Z16 Composite Bundles from R2.
-    Used for stateless CI/CD builds to prevent re-baking existing tiles.
-    """
-    lib.logger.info(f"☁️  Checking Cloud Inventory for '{tid}'...")
-    try:
-        s3 = uploader.get_client()
-        paginator = s3.get_paginator('list_objects_v2')
-        
-        # Target Path: {tid}/bundles/composite/16/
-        prefix = f"{tid}/bundles/composite/16/"
-        
-        existing = set()
-        count = 0
-        
-        for page in paginator.paginate(Bucket=config.R2_BUCKET_NAME, Prefix=prefix):
-            if 'Contents' in page:
-                for obj in page['Contents']:
-                    # Extract filename: "krasnovia_gap/bundles/composite/16/40_40.pak" -> "40_40.pak"
-                    key = obj['Key']
-                    filename = os.path.basename(key)
-                    existing.add(filename)
-                    count += 1
-                    
-        lib.logger.info(f"   ✅ Found {count} existing bundles on R2.")
-        return existing
-        
-    except Exception as e:
-        lib.logger.warning(f"   ⚠️  Failed to fetch remote inventory: {e}")
-        lib.logger.warning("      Proceeding as if cloud is empty (Full Rebuild).")
-        return set()
+from baking import (
+    validator, geometry, rubble, packer, bundler, 
+    fetcher, visuals, workload, inventory, spatial
+)
 
 def run_pipeline(args):
     tid = args.theatre_id
@@ -137,16 +58,17 @@ def run_pipeline(args):
             sys.exit(1)
 
     # 3. Phase 2: Foundation (A13 Gate 0)
+    # Even in matrix/shard mode, we run this. It's idempotent and fast if files exist.
     fetch_foundation.fetch_foundation(tid, upload=args.upload, validate_math=False)
 
     # 4. Ingest Vectors
     lib.logger.info("   📥 Ingesting Vector Data...")
     raw_vectors = fetcher.fetch_vectors(manifest)
     
-    # 5. Spatial Indexing
+    # 5. Spatial Indexing (Delegated to spatial.py)
     grid_size = lib.Z16_GRID_DIVISIONS
     theatre_size = lib.THEATRE_SIZE_M
-    grid_index = spatial_index_vectors(raw_vectors, grid_size, theatre_size)
+    grid_index = spatial.index_vectors(raw_vectors, grid_size, theatre_size)
 
     # 6. Load Global NLCD (For Visual Baking)
     nlcd_path = os.path.join(manifest['base_path'], "landcover_global.png")
@@ -157,35 +79,16 @@ def run_pipeline(args):
     else:
         lib.logger.warning("   ⚠️ Global NLCD missing. Tiles will lack vegetation color.")
 
-    # 7. Determine Workload
-    work_queue = []
-    
-    if args.sector == 'center':
-        center = grid_size // 2
-        rng = range(center - 2, center + 2)
-        for y in rng:
-            for x in rng:
-                work_queue.append((x, y))
-        lib.logger.info(f"   🎯 Target: Center Sector ({len(work_queue)} tiles)")
-        
-    elif args.sector == 'full':
-        for y in range(grid_size):
-            for x in range(grid_size):
-                work_queue.append((x, y))
-        lib.logger.info(f"   🌍 Target: Full Theatre ({len(work_queue)} tiles)")
-        
-    else:
-        try:
-            tx, ty = map(int, args.sector.split('_'))
-            work_queue.append((tx, ty))
-        except ValueError:
-            lib.logger.error("Invalid sector format.")
-            return
+    # 7. Determine Workload (Delegated to workload.py)
+    work_queue = workload.calculate_work_queue(args, grid_size)
+    if not work_queue:
+        lib.logger.warning("   ⚠️  No tiles scheduled for processing.")
+        return
 
-    # 8. Check Remote State (if requested)
+    # 8. Check Remote State (Delegated to inventory.py)
     remote_existing = set()
     if args.check_cloud and not args.force:
-        remote_existing = get_remote_bundle_list(tid)
+        remote_existing = inventory.get_remote_bundle_list(tid)
 
     # 9. Execute Loop
     base_dir = manifest['base_path']
@@ -212,8 +115,9 @@ def run_pipeline(args):
         # A. Existence Check (Local & Cloud)
         # 1. Cloud Check
         if pak_filename in remote_existing:
-            # lib.logger.info(f"   ⏩ Skipping {tile_id} (Exists on Cloud)")
             skipped_count += 1
+            if skipped_count % 100 == 0:
+                lib.logger.info(f"   ⏩ Skipped {skipped_count} existing tiles on Cloud so far...")
             continue
 
         # 2. Local Check
@@ -236,7 +140,6 @@ def run_pipeline(args):
         )
         
         # If no vectors and we aren't forcing, skip empty tiles
-        # (In full production we might check height variance here too)
         if not has_content and not args.force:
             skipped_count += 1
             continue
@@ -319,9 +222,21 @@ def main():
     parser = argparse.ArgumentParser(description="Grid Salvo Asset Pipeline (Phase 5)")
     parser.add_argument("theatre_id", help="Theatre ID (e.g., krasnovia_gap)")
     
-    parser.add_argument("--sector", default="center", 
-                        help="Build Scope: 'center', 'full', or 'x_y'")
+    # Build Scope
+    parser.add_argument("--sector", default=None, 
+                        help="Build Scope: 'center', 'full', or 'x_y'.")
+    parser.add_argument("--mega-sector", default=None,
+                        help="Distributed Build (Legacy): 'col_row' (e.g. 0_0).")
+    parser.add_argument("--center-matrix", default=None,
+                        help="Fast Iteration: '0-3' index. Splits center 4x4 into 4 quadrants.")
     
+    # Modulo Sharding (New Production Mode)
+    parser.add_argument("--shard-id", type=int, default=None,
+                        help="Worker ID (0 to shard-count - 1)")
+    parser.add_argument("--shard-count", type=int, default=None,
+                        help="Total number of workers")
+    
+    # Flags
     parser.add_argument("--upload", action="store_true", help="Upload results to R2")
     parser.add_argument("--check-cloud", action="store_true", help="Check R2 for existing bundles before baking")
     parser.add_argument("--force", action="store_true", help="Rebuild existing bundles")
@@ -330,6 +245,11 @@ def main():
     parser.add_argument("--validate-existing", action="store_true", help="Check integrity")
 
     args = parser.parse_args()
+    
+    # Default fallback if no targeting arguments are provided
+    has_shard = (args.shard_id is not None and args.shard_count is not None)
+    if not args.sector and not args.mega_sector and args.center_matrix is None and not has_shard:
+        args.sector = 'center'
     
     run_pipeline(args)
 
