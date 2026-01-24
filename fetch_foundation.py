@@ -1,12 +1,14 @@
 """
 @file scripts/fetch_foundation.py
-@stamp 2026-01-24T19:00:00Z
+@stamp 2026-01-24T20:00:00Z
 @architectural-role Orchestrator (Phase 2)
 @description The Master Ingestion Script for 'Level 0' assets.
-             Updated with 'restore' command to deploy source manifests to the runtime directory.
+             Updated to handle Path Agnosticism (CI Root vs Local Project Root).
+             Auto-restores manifest if missing in runtime.
 @core-principles
-  1. MANIFEST AS SOURCE: The definition lives in scripts/data/manifests/ (Version Controlled).
-  2. RUNTIME HYDRATION: The pipeline ensures public/ structure exists before processing.
+  1. MANIFEST AS SOURCE: The definition lives in data/manifests/ (Version Controlled).
+  2. EPHEMERAL HYDRATION: Can rebuild the 'public' runtime structure from scratch in CI.
+  3. PATH AGNOSTIC: Works whether CWD is the Repo Root (CI) or Project Root (Local).
 @api-declaration
   - restore_manifest(tid)
   - init_theatre(id, name, lat, lon)
@@ -31,38 +33,62 @@ import theatre_lib as lib
 import uploader
 import config
 
+def get_source_manifest_path(tid):
+    """
+    Locates the source manifest JSON, handling both Local and CI directory structures.
+    """
+    filename = f"{tid}.json"
+    
+    # Priority 1: CI Environment (Repo Root is 'scripts' content)
+    # Path: ./data/manifests/krasnovia_gap.json
+    p1 = os.path.join("data", "manifests", filename)
+    if os.path.exists(p1):
+        return p1
+        
+    # Priority 2: Local Environment (Repo is subfolder 'scripts')
+    # Path: ./scripts/data/manifests/krasnovia_gap.json
+    p2 = os.path.join("scripts", "data", "manifests", filename)
+    if os.path.exists(p2):
+        return p2
+        
+    return None
+
 def restore_manifest(tid):
     """
     Hydrates the runtime environment by copying the Source Manifest 
-    from 'scripts/data/manifests/' to 'public/assets/theatres/'.
+    from version control to the runtime 'public' folder.
     """
     # 1. Locate Source
-    # Assumes script is in scripts/fetch_foundation.py -> root is ../..
-    # BUT sys.path check above suggests we run from root usually.
-    # Let's rely on relative paths from CWD (Repo Root).
+    source_path = get_source_manifest_path(tid)
     
-    source_path = os.path.join("scripts", "data", "manifests", f"{tid}.json")
-    
-    if not os.path.exists(source_path):
-        lib.logger.error(f"❌ Source manifest not found: {source_path}")
-        raise FileNotFoundError(f"Source manifest missing: {source_path}")
+    if not source_path:
+        lib.logger.error(f"❌ Source manifest not found for '{tid}' in data/ or scripts/data/")
+        raise FileNotFoundError(f"Source manifest missing for {tid}")
         
     # 2. Prepare Destination
+    # Runtime expects: public/assets/theatres/{tid}/manifest.json
     dest_dir = os.path.join("public", "assets", "theatres", tid)
     os.makedirs(dest_dir, exist_ok=True)
     dest_path = os.path.join(dest_dir, "manifest.json")
     
     # 3. Copy
     shutil.copy2(source_path, dest_path)
-    lib.logger.info(f"✅ Restored manifest for '{tid}' to {dest_path}")
+    lib.logger.info(f"✅ Restored manifest to {dest_path}")
 
 def init_theatre(tid, name, lat, lon, force=False):
     """
     Bootstraps the theatre directory and generates the Primary Source of Truth (PSOT) manifest.
-    Also saves a copy to scripts/data/manifests/ for version control.
+    Also saves a copy to data/manifests/ for version control.
     """
     base_path = os.path.join("public", "assets", "theatres", tid)
-    source_dir = os.path.join("scripts", "data", "manifests")
+    
+    # Determine Source Directory based on environment
+    # If 'scripts' dir exists in CWD, use scripts/data/manifests (Local)
+    # Else assume root is scripts content, use data/manifests (CI/Repo Root)
+    if os.path.isdir("scripts"):
+        source_dir = os.path.join("scripts", "data", "manifests")
+    else:
+        source_dir = os.path.join("data", "manifests")
     
     if os.path.exists(base_path) and not force:
         lib.logger.warning(f"Theatre '{tid}' already exists at {base_path}")
@@ -119,7 +145,7 @@ def fetch_foundation(tid, upload=False, validate_math=True):
             manifest = lib.load_manifest(tid)
         except Exception as e:
             lib.logger.error(f"FATAL: Could not load or restore manifest: {e}")
-            return
+            sys.exit(1)
 
     # A13 Gate 1: Math Check
     if validate_math:
@@ -140,8 +166,8 @@ def fetch_foundation(tid, upload=False, validate_math=True):
             lib.logger.info("   ☁️  Uploader initialized.")
         except Exception as e:
             lib.logger.error(f"   ❌ Uploader init failed: {e}")
-            return
-
+            # We continue even if upload fails, to generate local assets
+            
     try:
         from foundation import visuals_core as visuals, physics, logic
     except ImportError as e:
@@ -161,7 +187,7 @@ def fetch_foundation(tid, upload=False, validate_math=True):
     else:
         lib.logger.info("   ⏩ Global Heightmap exists. Skipping.")
         
-    if upload and os.path.exists(h_path):
+    if upload and os.path.exists(h_path) and s3:
         uploader.upload_file_sync(s3, h_path, f"{tid}/heightmap_global.bin")
 
     # 3. Logic Map
@@ -171,7 +197,7 @@ def fetch_foundation(tid, upload=False, validate_math=True):
     else:
         lib.logger.info("   ⏩ Logic Map exists. Skipping.")
 
-    if upload and os.path.exists(l_path):
+    if upload and os.path.exists(l_path) and s3:
         uploader.upload_file_sync(s3, l_path, f"{tid}/data.png")
 
     lib.logger.info(f"✨ Foundation Fetch Complete for {tid}.")
@@ -200,9 +226,13 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    if args.command == "restore":
-        restore_manifest(args.id)
-    elif args.command == "init":
-        init_theatre(args.id, args.name, args.lat, args.lon, args.force)
-    elif args.command == "fetch":
-        fetch_foundation(args.id, args.upload, validate_math=not args.skip_math)
+    try:
+        if args.command == "restore":
+            restore_manifest(args.id)
+        elif args.command == "init":
+            init_theatre(args.id, args.name, args.lat, args.lon, args.force)
+        elif args.command == "fetch":
+            fetch_foundation(args.id, args.upload, validate_math=not args.skip_math)
+    except Exception as e:
+        print(f"FAILED: {e}")
+        sys.exit(1)

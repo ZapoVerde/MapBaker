@@ -1,0 +1,35 @@
+{
+  "id": "krasnovia_gap",
+  "name": "Krasnovia Gap",
+  "version": "4.3",
+  "debug_show_all_labels": false,
+  "macro_region": "salish_sea",
+  "use_usgs_landcover": true,
+  "use_usgs_hydro": false,
+  "origin": {
+    "lat": 48.40,
+    "lon": -122.10
+  },
+  "bounds": { 
+    "minX": -50000, 
+    "maxX": 50000, 
+    "minZ": -50000, 
+    "maxZ": 50000 
+  },
+  "ocean_seeds": [
+    { "lat": 48.50, "lon": -122.60 },
+    { "lat": 48.30, "lon": -122.60 },
+    { "lat": 48.45, "lon": -122.50 }
+  ],
+  "projection": {
+    "type": "EPSG:3857_Custom",
+    "maxAltitude": 4000.0,
+    "cosLat": 0.0
+  },
+  "files": {
+    "visual_raw": "monolith_raw.png",
+    "height_bin": "heightmap_global.bin",
+    "logic": "data.png",
+    "horizon": "horizon_map.bin"
+  }
+}
