@@ -30,4 +30,4 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           PYTHONPATH: ${{ github.workspace }}
         run: |
-          python scripts/validate_deployment.py ${{ inputs.theatre_id }}
+          python validate_deployment.py ${{ inputs.theatre_id }}
