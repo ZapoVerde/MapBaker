@@ -1,15 +1,15 @@
 """
 @file scripts/fetch_foundation.py
-@stamp 2026-01-24T20:00:00Z
+@stamp 2026-01-24T20:30:00Z
 @architectural-role Orchestrator (Phase 2)
 @description The Master Ingestion Script for 'Level 0' assets.
-             Updated to handle Path Agnosticism (CI Root vs Local Project Root).
-             Auto-restores manifest if missing in runtime.
+             Updated to include 'save' command for Runtime -> Source synchronization.
 @core-principles
   1. MANIFEST AS SOURCE: The definition lives in data/manifests/ (Version Controlled).
   2. EPHEMERAL HYDRATION: Can rebuild the 'public' runtime structure from scratch in CI.
   3. PATH AGNOSTIC: Works whether CWD is the Repo Root (CI) or Project Root (Local).
 @api-declaration
+  - save_manifest(tid)
   - restore_manifest(tid)
   - init_theatre(id, name, lat, lon)
   - fetch_foundation(id, upload=False)
@@ -42,16 +42,46 @@ def get_source_manifest_path(tid):
     # Priority 1: CI Environment (Repo Root is 'scripts' content)
     # Path: ./data/manifests/krasnovia_gap.json
     p1 = os.path.join("data", "manifests", filename)
-    if os.path.exists(p1):
+    if os.path.exists(p1) or os.path.isdir(os.path.dirname(p1)):
         return p1
         
     # Priority 2: Local Environment (Repo is subfolder 'scripts')
     # Path: ./scripts/data/manifests/krasnovia_gap.json
     p2 = os.path.join("scripts", "data", "manifests", filename)
-    if os.path.exists(p2):
+    if os.path.exists(p2) or os.path.isdir(os.path.dirname(p2)):
         return p2
         
     return None
+
+def save_manifest(tid):
+    """
+    Developer Utility: Copies the Runtime Manifest (public) BACK to Source Control (data).
+    Run this after tweaking settings locally before committing.
+    """
+    # 1. Locate Runtime (Source for this operation)
+    runtime_path = os.path.join("public", "assets", "theatres", tid, "manifest.json")
+    
+    if not os.path.exists(runtime_path):
+        lib.logger.error(f"❌ Runtime manifest not found at {runtime_path}")
+        return
+
+    # 2. Locate Source (Destination for this operation)
+    source_path = get_source_manifest_path(tid)
+    
+    # If source doesn't exist yet, default to local structure
+    if not source_path:
+        source_path = os.path.join("scripts", "data", "manifests", f"{tid}.json")
+
+    # 3. Copy
+    try:
+        os.makedirs(os.path.dirname(source_path), exist_ok=True)
+        shutil.copy2(runtime_path, source_path)
+        lib.logger.info(f"💾 Saved manifest from Runtime -> Source")
+        lib.logger.info(f"   Src: {runtime_path}")
+        lib.logger.info(f"   Dst: {source_path}")
+        lib.logger.info("   👉 You can now commit changes.")
+    except Exception as e:
+        lib.logger.error(f"❌ Save failed: {e}")
 
 def restore_manifest(tid):
     """
@@ -61,8 +91,9 @@ def restore_manifest(tid):
     # 1. Locate Source
     source_path = get_source_manifest_path(tid)
     
-    if not source_path:
+    if not source_path or not os.path.exists(source_path):
         lib.logger.error(f"❌ Source manifest not found for '{tid}' in data/ or scripts/data/")
+        # In CI, we crash. In local, we might just be setting up.
         raise FileNotFoundError(f"Source manifest missing for {tid}")
         
     # 2. Prepare Destination
@@ -83,8 +114,6 @@ def init_theatre(tid, name, lat, lon, force=False):
     base_path = os.path.join("public", "assets", "theatres", tid)
     
     # Determine Source Directory based on environment
-    # If 'scripts' dir exists in CWD, use scripts/data/manifests (Local)
-    # Else assume root is scripts content, use data/manifests (CI/Repo Root)
     if os.path.isdir("scripts"):
         source_dir = os.path.join("scripts", "data", "manifests")
     else:
@@ -206,7 +235,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fetch and build foundation assets")
     subparsers = parser.add_subparsers(dest='command', required=True)
 
-    # Restore Command
+    # Save Command (Runtime -> Source)
+    save_parser = subparsers.add_parser('save', help='Copy Runtime manifest back to Source')
+    save_parser.add_argument('id', help='Theatre ID')
+
+    # Restore Command (Source -> Runtime)
     restore_parser = subparsers.add_parser('restore', help='Copy manifest from source to runtime')
     restore_parser.add_argument('id', help='Theatre ID')
 
@@ -227,7 +260,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     try:
-        if args.command == "restore":
+        if args.command == "save":
+            save_manifest(args.id)
+        elif args.command == "restore":
             restore_manifest(args.id)
         elif args.command == "init":
             init_theatre(args.id, args.name, args.lat, args.lon, args.force)
