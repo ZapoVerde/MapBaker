@@ -1,15 +1,16 @@
 """
 @file scripts/baking/geometry.py
-@stamp 2026-01-23T21:30:00+08:00
+@stamp 2026-01-24T23:45:00Z
 @architectural-role Geometry Orchestrator
 @description Coordinates the transformation of raw OSM data into binary assets.
              Delegates to sub-modules for Clipping, Classification, and Meshing.
              Implements "Micro-Cover" logic: inflates linear vegetation vectors 
              (hedges, tree rows) into physical 3D geometry using Config parameters.
+             Updated to clamp values to Uint16 limits to prevent packing crashes.
 @core-principles
   1. ORCHESTRATION ONLY: Contains logic flow, not math. Delegates implementation details.
   2. CONFIG DRIVEN: Uses scripts/config.py for vegetation dimensions and IDs.
-  3. METADATA ENRICHMENT: Prepares the geometric metadata required for the Rubble system.
+  3. ROBUSTNESS: Clamps 'Health' and 'ID' to 16-bit limits (65535) to prevent binary overflow.
 @api-declaration
   - process_tile(raw_buildings, raw_vegetation, tile_bounds) -> (bytes, list)
 @contract
@@ -22,6 +23,7 @@
 import math
 import sys
 import os
+import logging
 from shapely.geometry import LineString, Polygon
 
 # Ensure pipeline imports
@@ -29,6 +31,8 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
 from .geom import clipping, classification, meshing
+
+logger = logging.getLogger("GridSalvo")
 
 def process_tile(raw_buildings, raw_vegetation, tile_bounds):
     """
@@ -48,10 +52,18 @@ def process_tile(raw_buildings, raw_vegetation, tile_bounds):
     index_list = []
     
     # Local Tile Building ID counter (resets to 0 per tile as per Spec A5)
+    # Must fit in Uint16 (0-65535)
     local_id = 0
+    limit_reached = False
     
     # --- 1. PROCESS BUILDINGS ---
     for rb in raw_buildings:
+        if local_id >= 65535:
+            if not limit_reached:
+                logger.warning(f"   ⚠️ Tile limit reached (65535 items). Skipping remaining buildings.")
+                limit_reached = True
+            break
+
         # A. Spatial Filtering & Clipping
         fragments = clipping.clip_building_to_tile(rb['pts'], tile_bounds)
         
@@ -73,6 +85,12 @@ def process_tile(raw_buildings, raw_vegetation, tile_bounds):
     veg_width = config.MICRO_COVER['WIDTH_M']
 
     for rv in raw_vegetation:
+        if local_id >= 65535:
+            if not limit_reached:
+                logger.warning(f"   ⚠️ Tile limit reached (65535 items). Skipping vegetation.")
+                limit_reached = True
+            break
+
         raw_pts = rv['pts']
         if not raw_pts or len(raw_pts) < 2:
             continue
@@ -102,6 +120,9 @@ def process_tile(raw_buildings, raw_vegetation, tile_bounds):
         for shape in shapes_to_clip:
             if shape.is_empty: continue
             
+            if local_id >= 65535:
+                break # Inner loop break
+            
             # Extract exterior ring for clipping utility
             pts = list(shape.exterior.coords)
             
@@ -112,7 +133,6 @@ def process_tile(raw_buildings, raw_vegetation, tile_bounds):
                 continue
                 
             # Mesh with Vegetation attributes
-            # These will be baked into the physics bin, allowing units to collide with hedges.
             _process_fragments(
                 fragments, 
                 veg_type_id, 
@@ -147,13 +167,17 @@ def _process_fragments(fragments, b_type, height, b_id, vertex_buffer, index_lis
         # VERTEX_STRIDE is imported via meshing but we calculate index logic here
         start_vertex_idx = len(vertex_buffer) // meshing.VERTEX_STRIDE
         
+        # Health Calculation with Clamping (Prevent Uint16 Overflow)
+        raw_health = int(piece.area * 2)
+        clamped_health = min(65535, raw_health)
+        
         meta = {
             'id': b_id,
             'center_x': (p_min_x + p_max_x) / 2.0,
             'center_z': (p_min_z + p_max_z) / 2.0,
             'radius': math.sqrt(width*width + depth*depth) / 2.0,
             'type': b_type,
-            'health': int(piece.area * 2), # Health proportional to footprint area
+            'health': clamped_health, 
             'vertex_count': vertex_count,
             'start_vertex': start_vertex_idx,
             'bounds': (p_min_x, p_min_z, p_max_x, p_max_z), 
