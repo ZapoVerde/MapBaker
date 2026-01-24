@@ -1,6 +1,6 @@
 """
 @file bake_assets.py
-@stamp 2026-01-24T21:00:00Z
+@stamp 2026-01-24T22:30:00Z
 @architectural-role Master Orchestrator
 @description The Command Line Interface for the Asset Pipeline.
              Coordinates Phase 2 (Foundation), Phase 3 (Transient Analysis), 
@@ -10,7 +10,7 @@
   1. ORCHESTRATION ONLY: This file directs traffic; it does not contain business logic.
   2. MODULARITY: Relies on workload.py, inventory.py, and spatial.py for core algorithms.
   3. SPEC COMPLIANCE: Enforces A13 build protocols via the workload manager.
-  4. CI RESILIENCE: Auto-hydrates manifest from source 'manifest.json' if missing in runtime.
+  4. CI RESILIENCE: Auto-hydrates manifest and prefers R2 downloads for Foundation assets.
 @api-declaration
   - main()
 @contract
@@ -50,31 +50,24 @@ def ensure_manifest_exists(tid):
     if os.path.exists(runtime_path):
         return # Already exists (Local dev or previously fetched)
 
-    # CHANGE: Always look for 'manifest.json' in the source folder.
-    # We do not use the ID in the filename anymore.
     filename = "manifest.json"
     
     # Priority 1: CI Environment / Repo Root
-    # Path: ./data/manifests/manifest.json
     source_path = os.path.join("data", "manifests", filename)
     
     # Priority 2: Local Environment (running from project root)
-    # Path: ./scripts/data/manifests/manifest.json
     if not os.path.exists(source_path):
         alt_source = os.path.join("scripts", "data", "manifests", filename)
         if os.path.exists(alt_source):
             source_path = alt_source
         else:
-            # If neither exists, we truly can't proceed
             lib.logger.error(f"FATAL: Source manifest not found at {source_path} or {alt_source}")
             sys.exit(1)
 
     lib.logger.warning(f"⚠️  Runtime manifest missing. Hydrating from source: {source_path}")
     
-    # Create the directory structure
     os.makedirs(os.path.dirname(runtime_path), exist_ok=True)
     
-    # Copy the file
     try:
         shutil.copy2(source_path, runtime_path)
         lib.logger.info(f"✅ Restored manifest to {runtime_path}")
@@ -93,7 +86,7 @@ def run_pipeline(args):
         manifest = lib.load_manifest(tid)
     except Exception as e:
         lib.logger.critical(f"FATAL: {e}")
-        sys.exit(1) # EXIT 1 ensures CI fails Red
+        sys.exit(1)
 
     lib.logger.info(f"🔨 Starting Build Pipeline for '{manifest['name']}' ({tid})")
     
@@ -106,9 +99,14 @@ def run_pipeline(args):
             sys.exit(1)
 
     # 3. Phase 2: Foundation (A13 Gate 0)
-    # Even in matrix/shard mode, we run this. It's idempotent and fast if files exist.
+    # Allows downloading from R2 to prevent API throttling during distributed builds.
     try:
-        fetch_foundation.fetch_foundation(tid, upload=args.upload, validate_math=False)
+        fetch_foundation.fetch_foundation(
+            tid, 
+            upload=args.upload, 
+            validate_math=False,
+            allow_download=not args.no_download
+        )
     except Exception as e:
         lib.logger.critical(f"🛑 FOUNDATION FAILURE: {e}")
         sys.exit(1)
@@ -121,12 +119,12 @@ def run_pipeline(args):
         lib.logger.critical(f"🛑 VECTOR FETCH FAILURE: {e}")
         sys.exit(1)
     
-    # 5. Spatial Indexing (Delegated to spatial.py)
+    # 5. Spatial Indexing
     grid_size = lib.Z16_GRID_DIVISIONS
     theatre_size = lib.THEATRE_SIZE_M
     grid_index = spatial.index_vectors(raw_vectors, grid_size, theatre_size)
 
-    # 6. Load Global NLCD (For Visual Baking)
+    # 6. Load Global NLCD
     nlcd_path = os.path.join(manifest['base_path'], "landcover_global.png")
     nlcd_img = None
     if os.path.exists(nlcd_path):
@@ -135,13 +133,13 @@ def run_pipeline(args):
     else:
         lib.logger.warning("   ⚠️ Global NLCD missing. Tiles will lack vegetation color.")
 
-    # 7. Determine Workload (Delegated to workload.py)
+    # 7. Determine Workload
     work_queue = workload.calculate_work_queue(args, grid_size)
     if not work_queue:
         lib.logger.warning("   ⚠️  No tiles scheduled for processing.")
         return
 
-    # 8. Check Remote State (Delegated to inventory.py)
+    # 8. Check Remote State
     remote_existing = set()
     if args.check_cloud and not args.force:
         remote_existing = inventory.get_remote_bundle_list(tid)
@@ -151,14 +149,12 @@ def run_pipeline(args):
     bundle_dir = os.path.join(base_dir, "bundles", "composite", "16")
     os.makedirs(bundle_dir, exist_ok=True)
     
-    # Initialize Uploader if needed
     s3_client = None
     if args.upload:
         try:
             s3_client = uploader.get_client()
         except Exception as e:
             lib.logger.error(f"Failed to init uploader: {e}")
-            # We don't exit here, we might just bake locally
             
     processed_count = 0
     skipped_count = 0
@@ -170,15 +166,13 @@ def run_pipeline(args):
             pak_filename = f"{tile_id}.pak"
             pak_path = os.path.join(bundle_dir, pak_filename)
             
-            # A. Existence Check (Local & Cloud)
-            # 1. Cloud Check
+            # A. Existence Check
             if pak_filename in remote_existing:
                 skipped_count += 1
                 if skipped_count % 100 == 0:
                     lib.logger.info(f"   ⏩ Skipped {skipped_count} existing tiles on Cloud so far...")
                 continue
 
-            # 2. Local Check
             if not args.force and os.path.exists(pak_path):
                 if args.validate_existing:
                     if validator.validate_binary_header(pak_path, b'GSALPAK'):
@@ -188,16 +182,14 @@ def run_pipeline(args):
                     skipped_count += 1
                     continue
 
-            # B. Content Check (Sparse Optimization)
+            # B. Content Check
             tile_vectors = grid_index.get((tx, ty))
-            
             has_content = tile_vectors is not None and (
                 len(tile_vectors['buildings']) > 0 or 
                 len(tile_vectors['roads']) > 0 or
                 len(tile_vectors['vegetation']) > 0
             )
             
-            # If no vectors and we aren't forcing, skip empty tiles
             if not has_content and not args.force:
                 skipped_count += 1
                 continue
@@ -209,7 +201,7 @@ def run_pipeline(args):
             if os.path.exists(temp_tile_dir): shutil.rmtree(temp_tile_dir)
             os.makedirs(temp_tile_dir, exist_ok=True)
             
-            # D. Geometry Processing (Vectors)
+            # D. Geometry Processing
             if tile_vectors is None:
                 tile_vectors = {'buildings': [], 'roads': [], 'vegetation': []}
 
@@ -226,8 +218,7 @@ def run_pipeline(args):
             packer.write_rubble_bin(os.path.join(temp_tile_dir, "rubble.bin"), r_buf)
             packer.write_index_bin(os.path.join(temp_tile_dir, "building_index.bin"), idx_meta)
             
-            # E. Visual Baking (NLCD + Vectors)
-            # Ideally, we fetch Z18 Height here. For optimization, using flat/None unless specific need.
+            # E. Visual Baking
             _hm_z18 = None 
             
             visual_img = visuals.render_tile(
@@ -241,7 +232,7 @@ def run_pipeline(args):
             visual_path = os.path.join(temp_tile_dir, "visual.webp")
             visual_img.save(visual_path, quality=85)
             
-            # F. Physics Heightmap (Z16)
+            # F. Physics Heightmap
             height_path = os.path.join(temp_tile_dir, "heightmap.bin")
             dummy_height = np.zeros((513, 513), dtype=np.uint16)
             with open(height_path, 'wb') as f:
@@ -268,7 +259,6 @@ def run_pipeline(args):
                 # Upload
                 if args.upload and s3_client:
                     remote_key = f"{tid}/bundles/composite/16/{pak_filename}"
-                    # Use upload_task for sync or thread
                     uploader.upload_file_sync(s3_client, pak_path, remote_key)
             
             # H. Cleanup
@@ -277,13 +267,12 @@ def run_pipeline(args):
         except Exception as e:
             lib.logger.error(f"   ❌ Error processing tile {tx}_{ty}: {e}")
             errors_count += 1
-            # Continue to next tile, don't crash entire job for one tile failure
             
     lib.logger.info(f"✨ Build Complete. Processed {processed_count} bundles. Skipped {skipped_count}. Errors {errors_count}.")
     
     if errors_count > 0:
         lib.logger.warning(f"⚠️  Completed with {errors_count} errors.")
-        sys.exit(1) # Fail the job if any tile failed, so we know to check logs
+        sys.exit(1)
 
 def main():
     parser = argparse.ArgumentParser(description="Grid Salvo Asset Pipeline (Phase 5)")
@@ -297,7 +286,7 @@ def main():
     parser.add_argument("--center-matrix", default=None,
                         help="Fast Iteration: '0-3' index. Splits center 4x4 into 4 quadrants.")
     
-    # Modulo Sharding (New Production Mode)
+    # Modulo Sharding
     parser.add_argument("--shard-id", type=int, default=None,
                         help="Worker ID (0 to shard-count - 1)")
     parser.add_argument("--shard-count", type=int, default=None,
@@ -310,10 +299,10 @@ def main():
     parser.add_argument("--skip-math", action="store_true", help="Skip Gate 1 math validation")
     parser.add_argument("--preserve-transient", action="store_true", help="Keep temp files")
     parser.add_argument("--validate-existing", action="store_true", help="Check integrity")
+    parser.add_argument("--no-download", action="store_true", help="Force Foundation regeneration (ignore R2)")
 
     args = parser.parse_args()
     
-    # Default fallback if no targeting arguments are provided
     has_shard = (args.shard_id is not None and args.shard_count is not None)
     if not args.sector and not args.mega_sector and args.center_matrix is None and not has_shard:
         args.sector = 'center'

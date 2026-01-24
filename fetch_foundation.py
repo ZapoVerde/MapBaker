@@ -1,23 +1,25 @@
 """
 @file scripts/fetch_foundation.py
-@stamp 2026-01-24T21:30:00Z
+@stamp 2026-01-24T22:00:00Z
 @architectural-role Orchestrator (Phase 2)
 @description The Master Ingestion Script for 'Level 0' assets.
-             Updated to enforce 'manifest.json' as the singleton source filename.
+             Updated to include R2 Download capability to prevent API throttling
+             during distributed builds (The "Read Many" pattern).
 @core-principles
   1. MANIFEST AS SOURCE: The definition lives in data/manifests/manifest.json.
   2. EPHEMERAL HYDRATION: Can rebuild the 'public' runtime structure from scratch in CI.
-  3. PATH AGNOSTIC: Works whether CWD is the Repo Root (CI) or Project Root (Local).
+  3. CLOUD FIRST: Workers should attempt to download pre-baked foundation before generating.
 @api-declaration
   - save_manifest(tid)
   - restore_manifest(tid)
   - init_theatre(id, name, lat, lon)
-  - fetch_foundation(id, upload=False)
+  - fetch_foundation(id, upload=False, allow_download=True)
+  - download_foundation(tid) -> bool
 @contract
   assertions:
     purity: stateful
     state_ownership: [filesystem, r2_bucket]
-    external_io: [https_apis, file_write, file_read]
+    external_io: [https_apis, file_write, file_read, aws_s3]
 """
 
 import os
@@ -33,148 +35,132 @@ import theatre_lib as lib
 import uploader
 import config
 
+try:
+    import botocore
+except ImportError:
+    botocore = None
+
 def get_source_manifest_path():
-    """
-    Locates the source manifest JSON path.
-    We assume a Single-Theatre Repository structure where the source is always 'manifest.json'.
-    """
+    """Locates the source manifest JSON path."""
     filename = "manifest.json"
-    
-    # Priority 1: CI Environment (Repo Root is 'scripts' content)
-    # Path: ./data/manifests/manifest.json
     p1 = os.path.join("data", "manifests", filename)
-    if os.path.exists(p1) or os.path.isdir(os.path.dirname(p1)):
-        return p1
-        
-    # Priority 2: Local Environment (Repo is subfolder 'scripts')
-    # Path: ./scripts/data/manifests/manifest.json
+    if os.path.exists(p1) or os.path.isdir(os.path.dirname(p1)): return p1
     p2 = os.path.join("scripts", "data", "manifests", filename)
-    if os.path.exists(p2) or os.path.isdir(os.path.dirname(p2)):
-        return p2
-        
+    if os.path.exists(p2) or os.path.isdir(os.path.dirname(p2)): return p2
     return None
 
 def save_manifest(tid):
-    """
-    Developer Utility: Copies the Runtime Manifest (public) BACK to Source Control (data).
-    Run this after tweaking settings locally before committing.
-    """
-    # 1. Locate Runtime (Source for this operation)
+    """Developer Utility: Runtime -> Source."""
     runtime_path = os.path.join("public", "assets", "theatres", tid, "manifest.json")
-    
     if not os.path.exists(runtime_path):
         lib.logger.error(f"❌ Runtime manifest not found at {runtime_path}")
         return
-
-    # 2. Locate Source (Destination for this operation)
     source_path = get_source_manifest_path()
-    
-    # If source doesn't exist yet (and get_source returned None), default to local structure
-    if not source_path:
-        source_path = os.path.join("scripts", "data", "manifests", "manifest.json")
-
-    # 3. Copy
+    if not source_path: source_path = os.path.join("scripts", "data", "manifests", "manifest.json")
     try:
         os.makedirs(os.path.dirname(source_path), exist_ok=True)
         shutil.copy2(runtime_path, source_path)
         lib.logger.info(f"💾 Saved manifest from Runtime -> Source")
-        lib.logger.info(f"   Src: {runtime_path}")
-        lib.logger.info(f"   Dst: {source_path}")
-        lib.logger.info("   👉 You can now commit changes.")
     except Exception as e:
         lib.logger.error(f"❌ Save failed: {e}")
 
 def restore_manifest(tid):
-    """
-    Hydrates the runtime environment by copying the Source Manifest 
-    from version control to the runtime 'public' folder.
-    """
-    # 1. Locate Source
+    """CI Utility: Source -> Runtime."""
     source_path = get_source_manifest_path()
-    
     if not source_path or not os.path.exists(source_path):
         lib.logger.error(f"❌ Source manifest not found in data/ or scripts/data/")
-        # In CI, we crash. In local, we might just be setting up.
         raise FileNotFoundError(f"Source manifest missing")
-        
-    # 2. Prepare Destination
-    # Runtime expects: public/assets/theatres/{tid}/manifest.json
     dest_dir = os.path.join("public", "assets", "theatres", tid)
     os.makedirs(dest_dir, exist_ok=True)
     dest_path = os.path.join(dest_dir, "manifest.json")
-    
-    # 3. Copy
     shutil.copy2(source_path, dest_path)
     lib.logger.info(f"✅ Restored manifest to {dest_path}")
 
 def init_theatre(tid, name, lat, lon, force=False):
-    """
-    Bootstraps the theatre directory and generates the Primary Source of Truth (PSOT) manifest.
-    Also saves a copy to data/manifests/manifest.json.
-    """
+    """Bootstraps a new theatre."""
     base_path = os.path.join("public", "assets", "theatres", tid)
-    
-    # Determine Source Directory based on environment
-    if os.path.isdir("scripts"):
-        source_dir = os.path.join("scripts", "data", "manifests")
-    else:
-        source_dir = os.path.join("data", "manifests")
+    if os.path.isdir("scripts"): source_dir = os.path.join("scripts", "data", "manifests")
+    else: source_dir = os.path.join("data", "manifests")
     
     if os.path.exists(base_path) and not force:
-        lib.logger.warning(f"Theatre '{tid}' already exists at {base_path}")
+        lib.logger.warning(f"Theatre '{tid}' already exists")
         return
 
     os.makedirs(base_path, exist_ok=True)
     os.makedirs(source_dir, exist_ok=True)
     
-    # PSOT Definition
     manifest = {
-        "id": tid,
-        "name": name,
-        "origin": {
-            "lat": float(lat), 
-            "lon": float(lon)
-        },
-        "projection": {
-            "type": "EPSG:3857_Custom",
-            "maxAltitude": config.MAX_ENGINE_HEIGHT,
-            "cosLat": 0.0 
-        },
-        "files": {
-            "visual_raw": "monolith_raw.png",      
-            "height_bin": "heightmap_global.bin",  
-            "logic": "data.png",                   
-        }
+        "id": tid, "name": name,
+        "origin": { "lat": float(lat), "lon": float(lon) },
+        "projection": { "type": "EPSG:3857_Custom", "maxAltitude": config.MAX_ENGINE_HEIGHT, "cosLat": 0.0 },
+        "files": { "visual_raw": "monolith_raw.png", "height_bin": "heightmap_global.bin", "logic": "data.png" }
     }
     
-    # Write to Runtime
-    manifest_path = os.path.join(base_path, "manifest.json")
-    with open(manifest_path, 'w') as f:
-        json.dump(manifest, f, indent=2)
-        
-    # Write to Source (Version Control) - Always 'manifest.json'
-    source_path = os.path.join(source_dir, "manifest.json")
-    with open(source_path, 'w') as f:
-        json.dump(manifest, f, indent=2)
-    
+    with open(os.path.join(base_path, "manifest.json"), 'w') as f: json.dump(manifest, f, indent=2)
+    with open(os.path.join(source_dir, "manifest.json"), 'w') as f: json.dump(manifest, f, indent=2)
     lib.logger.info(f"✨ Theatre '{tid}' initialized.")
-    lib.logger.info(f"   Runtime: {manifest_path}")
-    lib.logger.info(f"   Source:  {source_path}")
 
-def fetch_foundation(tid, upload=False, validate_math=True):
+def download_foundation(tid):
+    """
+    Attempts to download the 3 Level 0 artifacts from R2.
+    Returns True if all 3 are successfully placed in the runtime folder.
+    """
+    manifest = lib.load_manifest(tid)
+    base_dir = manifest['base_path']
+    s3 = uploader.get_client()
+    
+    files = {
+        'heightmap_global.bin': f"{tid}/heightmap_global.bin",
+        'data.png': f"{tid}/data.png",
+        'monolith_raw.png': f"{tid}/monolith_raw.png" # Note: We store raw or ktx? Pipeline saves raw.
+        # Check visuals_core: it saves monolith_raw.png locally. 
+        # Check physics: saves heightmap_global.bin
+        # Check logic: saves data.png
+    }
+    
+    lib.logger.info(f"☁️  Attempting to download Foundation from R2...")
+    
+    success_count = 0
+    for local_name, remote_key in files.items():
+        local_path = os.path.join(base_dir, local_name)
+        
+        # If exists, skip
+        if os.path.exists(local_path):
+            success_count += 1
+            continue
+            
+        try:
+            s3.download_file(config.R2_BUCKET_NAME, remote_key, local_path)
+            lib.logger.info(f"   ⬇️  Downloaded {local_name}")
+            success_count += 1
+        except Exception:
+            lib.logger.info(f"   ⚠️  Remote missing: {remote_key}")
+            # Don't crash, just return False so we generate it
+            pass
+            
+    if success_count == len(files):
+        lib.logger.info("   ✅ Foundation successfully restored from Cloud.")
+        return True
+    
+    return False
+
+def fetch_foundation(tid, upload=False, validate_math=True, allow_download=True):
     """
     Orchestrates the acquisition of the three 'Level 0' Foundation Assets.
+    Priority:
+      1. Local Disk (Already exists)
+      2. R2 Download (If allow_download=True)
+      3. Generation (OSM/USGS)
     """
-    # Step 0: Ensure Manifest Exists (Auto-Restore)
+    # Step 0: Ensure Manifest
     try:
         manifest = lib.load_manifest(tid)
     except FileNotFoundError:
-        lib.logger.warning(f"Manifest missing in runtime. Attempting restore from source...")
         try:
             restore_manifest(tid)
             manifest = lib.load_manifest(tid)
         except Exception as e:
-            lib.logger.error(f"FATAL: Could not load or restore manifest: {e}")
+            lib.logger.error(f"FATAL: Manifest error: {e}")
             sys.exit(1)
 
     # A13 Gate 1: Math Check
@@ -187,17 +173,22 @@ def fetch_foundation(tid, upload=False, validate_math=True):
             lib.logger.critical(f"🛑 GATE 1 FAILURE: {e}")
             sys.exit(1)
 
-    lib.logger.info(f"🚀 Starting Foundation Fetch for '{manifest['name']}' ({tid})...")
+    # OPTION A: CLOUD RESTORE
+    # If we are in a swarm, we prefer downloading over generating.
+    if allow_download:
+        if download_foundation(tid):
+            return # Done!
+
+    # OPTION B: GENERATE FROM SOURCE
+    lib.logger.info(f"🚀 Generating Foundation for '{manifest['name']}' (Source fetch)...")
     
     s3 = None
     if upload:
         try:
             s3 = uploader.get_client()
-            lib.logger.info("   ☁️  Uploader initialized.")
         except Exception as e:
             lib.logger.error(f"   ❌ Uploader init failed: {e}")
-            # We continue even if upload fails, to generate local assets
-            
+
     try:
         from foundation import visuals_core as visuals, physics, logic
     except ImportError as e:
@@ -207,68 +198,56 @@ def fetch_foundation(tid, upload=False, validate_math=True):
     # 1. Visual Monolith
     if not os.path.exists(os.path.join(manifest['base_path'], "monolith_raw.png")):
         visuals.generate_visual_monolith(manifest)
-    else:
-        lib.logger.info("   ⏩ Visual Monolith exists. Skipping.")
+        if upload: uploader.upload_file_sync(s3, os.path.join(manifest['base_path'], "monolith_raw.png"), f"{tid}/monolith_raw.png")
     
     # 2. Physics Heightmap
-    h_path = os.path.join(manifest['base_path'], "heightmap_global.bin")
-    if not os.path.exists(h_path):
+    if not os.path.exists(os.path.join(manifest['base_path'], "heightmap_global.bin")):
         physics.generate_physics_map(manifest)
-    else:
-        lib.logger.info("   ⏩ Global Heightmap exists. Skipping.")
-        
-    if upload and os.path.exists(h_path) and s3:
-        uploader.upload_file_sync(s3, h_path, f"{tid}/heightmap_global.bin")
+        if upload: uploader.upload_file_sync(s3, os.path.join(manifest['base_path'], "heightmap_global.bin"), f"{tid}/heightmap_global.bin")
 
     # 3. Logic Map
-    l_path = os.path.join(manifest['base_path'], "data.png")
-    if not os.path.exists(l_path):
+    if not os.path.exists(os.path.join(manifest['base_path'], "data.png")):
         logic.generate_logic_map(manifest)
-    else:
-        lib.logger.info("   ⏩ Logic Map exists. Skipping.")
+        if upload: uploader.upload_file_sync(s3, os.path.join(manifest['base_path'], "data.png"), f"{tid}/data.png")
 
-    if upload and os.path.exists(l_path) and s3:
-        uploader.upload_file_sync(s3, l_path, f"{tid}/data.png")
-
-    lib.logger.info(f"✨ Foundation Fetch Complete for {tid}.")
+    lib.logger.info(f"✨ Foundation Complete.")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fetch and build foundation assets")
     subparsers = parser.add_subparsers(dest='command', required=True)
 
-    # Save Command (Runtime -> Source)
     save_parser = subparsers.add_parser('save', help='Copy Runtime manifest back to Source')
     save_parser.add_argument('id', help='Theatre ID')
 
-    # Restore Command (Source -> Runtime)
     restore_parser = subparsers.add_parser('restore', help='Copy manifest from source to runtime')
     restore_parser.add_argument('id', help='Theatre ID')
 
-    # Init Command
     init_parser = subparsers.add_parser('init', help='Initialize a new theatre')
-    init_parser.add_argument('id', help='Theatre ID (folder name)')
+    init_parser.add_argument('id', help='Theatre ID')
     init_parser.add_argument('name', help='Display Name')
     init_parser.add_argument('lat', type=float, help='Center Latitude')
     init_parser.add_argument('lon', type=float, help='Center Longitude')
-    init_parser.add_argument('--force', action='store_true', help='Overwrite existing manifest')
+    init_parser.add_argument('--force', action='store_true', help='Overwrite')
 
-    # Fetch Command
     fetch_parser = subparsers.add_parser('fetch', help='Download assets from USGS/OSM')
     fetch_parser.add_argument('id', help='Theatre ID')
-    fetch_parser.add_argument('--upload', action='store_true', help='Upload assets to R2 after generation')
+    fetch_parser.add_argument('--upload', action='store_true', help='Upload assets to R2')
     fetch_parser.add_argument('--skip-math', action='store_true', help='Skip Gate 1 math check')
+    fetch_parser.add_argument('--no-download', action='store_true', help='Force regeneration, ignore R2')
 
     args = parser.parse_args()
 
     try:
-        if args.command == "save":
-            save_manifest(args.id)
-        elif args.command == "restore":
-            restore_manifest(args.id)
-        elif args.command == "init":
-            init_theatre(args.id, args.name, args.lat, args.lon, args.force)
-        elif args.command == "fetch":
-            fetch_foundation(args.id, args.upload, validate_math=not args.skip_math)
+        if args.command == "save": save_manifest(args.id)
+        elif args.command == "restore": restore_manifest(args.id)
+        elif args.command == "init": init_theatre(args.id, args.name, args.lat, args.lon, args.force)
+        elif args.command == "fetch": 
+            fetch_foundation(
+                args.id, 
+                args.upload, 
+                validate_math=not args.skip_math,
+                allow_download=not args.no_download
+            )
     except Exception as e:
         print(f"FAILED: {e}")
         sys.exit(1)
