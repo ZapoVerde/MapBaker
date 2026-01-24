@@ -1,28 +1,28 @@
 """
 @file scripts/fetch_foundation.py
-@stamp 2025-12-29T15:35:00+08:00
+@stamp 2026-01-24T19:00:00Z
 @architectural-role Orchestrator (Phase 2)
 @description The Master Ingestion Script for 'Level 0' assets.
-             Initializes the theatre directory, creates the PSOT manifest, and 
-             coordinates the fetching of the three Global Assets (Visual, Physics, Logic).
+             Updated with 'restore' command to deploy source manifests to the runtime directory.
 @core-principles
-  1. IDEMPOTENCY: Safely resumes if interrupted. Checks for existing files before fetching.
-  2. MODULARITY: Delegates specific asset generation to 'foundation.visuals', 'foundation.physics', and 'foundation.logic'.
-  3. A13 COMPLIANCE: Implements the 'Gate 1' Math Check before running if requested.
+  1. MANIFEST AS SOURCE: The definition lives in scripts/data/manifests/ (Version Controlled).
+  2. RUNTIME HYDRATION: The pipeline ensures public/ structure exists before processing.
 @api-declaration
+  - restore_manifest(tid)
   - init_theatre(id, name, lat, lon)
   - fetch_foundation(id, upload=False)
 @contract
   assertions:
     purity: stateful
     state_ownership: [filesystem, r2_bucket]
-    external_io: [https_apis, file_write]
+    external_io: [https_apis, file_write, file_read]
 """
 
 import os
 import sys
 import argparse
 import json
+import shutil
 import logging
 
 # Ensure local libs are importable
@@ -31,22 +31,45 @@ import theatre_lib as lib
 import uploader
 import config
 
-# Lazy imports for sub-modules to prevent circular dependency issues during init
-# (They will be imported inside fetch_foundation)
+def restore_manifest(tid):
+    """
+    Hydrates the runtime environment by copying the Source Manifest 
+    from 'scripts/data/manifests/' to 'public/assets/theatres/'.
+    """
+    # 1. Locate Source
+    # Assumes script is in scripts/fetch_foundation.py -> root is ../..
+    # BUT sys.path check above suggests we run from root usually.
+    # Let's rely on relative paths from CWD (Repo Root).
+    
+    source_path = os.path.join("scripts", "data", "manifests", f"{tid}.json")
+    
+    if not os.path.exists(source_path):
+        lib.logger.error(f"❌ Source manifest not found: {source_path}")
+        raise FileNotFoundError(f"Source manifest missing: {source_path}")
+        
+    # 2. Prepare Destination
+    dest_dir = os.path.join("public", "assets", "theatres", tid)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_path = os.path.join(dest_dir, "manifest.json")
+    
+    # 3. Copy
+    shutil.copy2(source_path, dest_path)
+    lib.logger.info(f"✅ Restored manifest for '{tid}' to {dest_path}")
 
 def init_theatre(tid, name, lat, lon, force=False):
     """
     Bootstraps the theatre directory and generates the Primary Source of Truth (PSOT) manifest.
+    Also saves a copy to scripts/data/manifests/ for version control.
     """
     base_path = os.path.join("public", "assets", "theatres", tid)
+    source_dir = os.path.join("scripts", "data", "manifests")
     
-    # Safety Check
     if os.path.exists(base_path) and not force:
         lib.logger.warning(f"Theatre '{tid}' already exists at {base_path}")
-        lib.logger.warning("Use --force to overwrite the manifest (safe for existing assets).")
         return
 
     os.makedirs(base_path, exist_ok=True)
+    os.makedirs(source_dir, exist_ok=True)
     
     # PSOT Definition
     manifest = {
@@ -59,36 +82,47 @@ def init_theatre(tid, name, lat, lon, force=False):
         "projection": {
             "type": "EPSG:3857_Custom",
             "maxAltitude": config.MAX_ENGINE_HEIGHT,
-            "cosLat": 0.0 # Will be calculated by theatre_lib on load, but placeholder here
+            "cosLat": 0.0 
         },
         "files": {
-            "visual_raw": "monolith_raw.png",      # Input for Stylize
-            "height_bin": "heightmap_global.bin",  # L0 Physics (Raw Uint16)
-            "logic": "data.png",                   # L0 Logic (OSM Raster)
+            "visual_raw": "monolith_raw.png",      
+            "height_bin": "heightmap_global.bin",  
+            "logic": "data.png",                   
         }
     }
     
+    # Write to Runtime
     manifest_path = os.path.join(base_path, "manifest.json")
     with open(manifest_path, 'w') as f:
         json.dump(manifest, f, indent=2)
+        
+    # Write to Source (Version Control)
+    source_path = os.path.join(source_dir, f"{tid}.json")
+    with open(source_path, 'w') as f:
+        json.dump(manifest, f, indent=2)
     
     lib.logger.info(f"✨ Theatre '{tid}' initialized.")
-    lib.logger.info(f"   Origin: {lat}, {lon}")
-    lib.logger.info(f"   Manifest: {manifest_path}")
+    lib.logger.info(f"   Runtime: {manifest_path}")
+    lib.logger.info(f"   Source:  {source_path}")
 
 def fetch_foundation(tid, upload=False, validate_math=True):
     """
     Orchestrates the acquisition of the three 'Level 0' Foundation Assets.
     """
+    # Step 0: Ensure Manifest Exists (Auto-Restore)
     try:
         manifest = lib.load_manifest(tid)
-    except Exception as e:
-        lib.logger.error(f"Failed to load manifest: {e}")
-        return
+    except FileNotFoundError:
+        lib.logger.warning(f"Manifest missing in runtime. Attempting restore from source...")
+        try:
+            restore_manifest(tid)
+            manifest = lib.load_manifest(tid)
+        except Exception as e:
+            lib.logger.error(f"FATAL: Could not load or restore manifest: {e}")
+            return
 
     # A13 Gate 1: Math Check
     if validate_math:
-        # Import validator only when needed
         from baking import validator
         origin = manifest['origin']
         try:
@@ -99,7 +133,6 @@ def fetch_foundation(tid, upload=False, validate_math=True):
 
     lib.logger.info(f"🚀 Starting Foundation Fetch for '{manifest['name']}' ({tid})...")
     
-    # Initialize Uploader
     s3 = None
     if upload:
         try:
@@ -109,26 +142,19 @@ def fetch_foundation(tid, upload=False, validate_math=True):
             lib.logger.error(f"   ❌ Uploader init failed: {e}")
             return
 
-    # Import Generators
-    # Note: These scripts must exist in scripts/foundation/
     try:
         from foundation import visuals_core as visuals, physics, logic
     except ImportError as e:
         lib.logger.critical(f"❌ Could not import foundation modules: {e}")
-        lib.logger.critical("   Ensure scripts/foundation/ contains visuals.py, physics.py, logic.py")
         sys.exit(1)
 
     # 1. Visual Monolith
-    # ------------------
     if not os.path.exists(os.path.join(manifest['base_path'], "monolith_raw.png")):
         visuals.generate_visual_monolith(manifest)
     else:
         lib.logger.info("   ⏩ Visual Monolith exists. Skipping.")
     
-    # Note: We don't upload monolith_raw.png. We upload the stylized result later.
-
     # 2. Physics Heightmap
-    # --------------------
     h_path = os.path.join(manifest['base_path'], "heightmap_global.bin")
     if not os.path.exists(h_path):
         physics.generate_physics_map(manifest)
@@ -139,7 +165,6 @@ def fetch_foundation(tid, upload=False, validate_math=True):
         uploader.upload_file_sync(s3, h_path, f"{tid}/heightmap_global.bin")
 
     # 3. Logic Map
-    # ------------
     l_path = os.path.join(manifest['base_path'], "data.png")
     if not os.path.exists(l_path):
         logic.generate_logic_map(manifest)
@@ -154,6 +179,10 @@ def fetch_foundation(tid, upload=False, validate_math=True):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fetch and build foundation assets")
     subparsers = parser.add_subparsers(dest='command', required=True)
+
+    # Restore Command
+    restore_parser = subparsers.add_parser('restore', help='Copy manifest from source to runtime')
+    restore_parser.add_argument('id', help='Theatre ID')
 
     # Init Command
     init_parser = subparsers.add_parser('init', help='Initialize a new theatre')
@@ -171,8 +200,9 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    if args.command == "init":
+    if args.command == "restore":
+        restore_manifest(args.id)
+    elif args.command == "init":
         init_theatre(args.id, args.name, args.lat, args.lon, args.force)
     elif args.command == "fetch":
-        # Invert skip flag for the function argument
         fetch_foundation(args.id, args.upload, validate_math=not args.skip_math)
