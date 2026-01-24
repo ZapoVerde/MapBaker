@@ -1,6 +1,6 @@
 """
 @file bake_assets.py
-@stamp 2026-01-24T22:30:00Z
+@stamp 2026-01-24T23:30:00Z
 @architectural-role Master Orchestrator
 @description The Command Line Interface for the Asset Pipeline.
              Coordinates Phase 2 (Foundation), Phase 3 (Transient Analysis), 
@@ -10,7 +10,7 @@
   1. ORCHESTRATION ONLY: This file directs traffic; it does not contain business logic.
   2. MODULARITY: Relies on workload.py, inventory.py, and spatial.py for core algorithms.
   3. SPEC COMPLIANCE: Enforces A13 build protocols via the workload manager.
-  4. CI RESILIENCE: Auto-hydrates manifest and prefers R2 downloads for Foundation assets.
+  4. CI RESILIENCE: Auto-hydrates manifest, prefers R2 downloads, and uses Vector Caching.
 @api-declaration
   - main()
 @contract
@@ -24,6 +24,7 @@ import os
 import sys
 import argparse
 import shutil
+import json
 import numpy as np
 from PIL import Image
 
@@ -111,13 +112,23 @@ def run_pipeline(args):
         lib.logger.critical(f"🛑 FOUNDATION FAILURE: {e}")
         sys.exit(1)
 
-    # 4. Ingest Vectors
-    lib.logger.info("   📥 Ingesting Vector Data...")
-    try:
-        raw_vectors = fetcher.fetch_vectors(manifest)
-    except Exception as e:
-        lib.logger.critical(f"🛑 VECTOR FETCH FAILURE: {e}")
-        sys.exit(1)
+    # 4. Ingest Vectors (Optimized for Swarm)
+    vec_path = os.path.join(manifest['base_path'], "vectors.json")
+    if os.path.exists(vec_path):
+        lib.logger.info("   📦 Using Cached Vectors from Foundation...")
+        try:
+            with open(vec_path, 'r') as f:
+                raw_vectors = json.load(f)
+        except Exception as e:
+            lib.logger.error(f"   ❌ Cache corrupt: {e}. Falling back to network.")
+            raw_vectors = fetcher.fetch_vectors(manifest)
+    else:
+        lib.logger.info("   📥 Ingesting Vector Data (Network)...")
+        try:
+            raw_vectors = fetcher.fetch_vectors(manifest)
+        except Exception as e:
+            lib.logger.critical(f"🛑 VECTOR FETCH FAILURE: {e}")
+            sys.exit(1)
     
     # 5. Spatial Indexing
     grid_size = lib.Z16_GRID_DIVISIONS

@@ -1,14 +1,15 @@
 """
 @file scripts/fetch_foundation.py
-@stamp 2026-01-24T22:00:00Z
+@stamp 2026-01-24T23:00:00Z
 @architectural-role Orchestrator (Phase 2)
 @description The Master Ingestion Script for 'Level 0' assets.
-             Updated to include R2 Download capability to prevent API throttling
-             during distributed builds (The "Read Many" pattern).
+             Updated to include Global NLCD and Vector Caching in the seed payload.
+             This moves the heavy OSM/NLCD operations to the single Seed job,
+             preventing API throttling during the distributed Bake phase.
 @core-principles
   1. MANIFEST AS SOURCE: The definition lives in data/manifests/manifest.json.
   2. EPHEMERAL HYDRATION: Can rebuild the 'public' runtime structure from scratch in CI.
-  3. CLOUD FIRST: Workers should attempt to download pre-baked foundation before generating.
+  3. CLOUD FIRST: Workers download pre-baked Foundation (Images + Vectors) from R2.
 @api-declaration
   - save_manifest(tid)
   - restore_manifest(tid)
@@ -34,6 +35,9 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import theatre_lib as lib
 import uploader
 import config
+
+# Import Baking Fetcher for Vector Seeding
+from baking import fetcher
 
 try:
     import botocore
@@ -102,20 +106,20 @@ def init_theatre(tid, name, lat, lon, force=False):
 
 def download_foundation(tid):
     """
-    Attempts to download the 3 Level 0 artifacts from R2.
-    Returns True if all 3 are successfully placed in the runtime folder.
+    Attempts to download the extended Level 0 artifacts from R2.
+    Includes Vectors and NLCD to offload processing from workers.
     """
     manifest = lib.load_manifest(tid)
     base_dir = manifest['base_path']
     s3 = uploader.get_client()
     
+    # Extended Foundation File List
     files = {
         'heightmap_global.bin': f"{tid}/heightmap_global.bin",
         'data.png': f"{tid}/data.png",
-        'monolith_raw.png': f"{tid}/monolith_raw.png" # Note: We store raw or ktx? Pipeline saves raw.
-        # Check visuals_core: it saves monolith_raw.png locally. 
-        # Check physics: saves heightmap_global.bin
-        # Check logic: saves data.png
+        'monolith_raw.png': f"{tid}/monolith_raw.png",
+        'landcover_global.png': f"{tid}/landcover_global.png", # The missing NLCD
+        'vectors.json': f"{tid}/vectors.json"                  # The pre-fetched vectors
     }
     
     lib.logger.info(f"☁️  Attempting to download Foundation from R2...")
@@ -124,7 +128,6 @@ def download_foundation(tid):
     for local_name, remote_key in files.items():
         local_path = os.path.join(base_dir, local_name)
         
-        # If exists, skip
         if os.path.exists(local_path):
             success_count += 1
             continue
@@ -135,7 +138,6 @@ def download_foundation(tid):
             success_count += 1
         except Exception:
             lib.logger.info(f"   ⚠️  Remote missing: {remote_key}")
-            # Don't crash, just return False so we generate it
             pass
             
     if success_count == len(files):
@@ -146,11 +148,8 @@ def download_foundation(tid):
 
 def fetch_foundation(tid, upload=False, validate_math=True, allow_download=True):
     """
-    Orchestrates the acquisition of the three 'Level 0' Foundation Assets.
-    Priority:
-      1. Local Disk (Already exists)
-      2. R2 Download (If allow_download=True)
-      3. Generation (OSM/USGS)
+    Orchestrates the acquisition of the Foundation Assets.
+    Now includes Vector caching and NLCD upload.
     """
     # Step 0: Ensure Manifest
     try:
@@ -174,10 +173,9 @@ def fetch_foundation(tid, upload=False, validate_math=True, allow_download=True)
             sys.exit(1)
 
     # OPTION A: CLOUD RESTORE
-    # If we are in a swarm, we prefer downloading over generating.
     if allow_download:
         if download_foundation(tid):
-            return # Done!
+            return 
 
     # OPTION B: GENERATE FROM SOURCE
     lib.logger.info(f"🚀 Generating Foundation for '{manifest['name']}' (Source fetch)...")
@@ -195,20 +193,42 @@ def fetch_foundation(tid, upload=False, validate_math=True, allow_download=True)
         lib.logger.critical(f"❌ Could not import foundation modules: {e}")
         sys.exit(1)
 
-    # 1. Visual Monolith
+    # 1. Visual Monolith & NLCD
+    # Note: generate_visual_monolith fetches NLCD internally if configured
     if not os.path.exists(os.path.join(manifest['base_path'], "monolith_raw.png")):
         visuals.generate_visual_monolith(manifest)
-        if upload: uploader.upload_file_sync(s3, os.path.join(manifest['base_path'], "monolith_raw.png"), f"{tid}/monolith_raw.png")
+        if upload: 
+            uploader.upload_file_sync(s3, os.path.join(manifest['base_path'], "monolith_raw.png"), f"{tid}/monolith_raw.png")
+            # Also check for NLCD output and upload it
+            nlcd_p = os.path.join(manifest['base_path'], "landcover_global.png")
+            if os.path.exists(nlcd_p):
+                uploader.upload_file_sync(s3, nlcd_p, f"{tid}/landcover_global.png")
     
     # 2. Physics Heightmap
     if not os.path.exists(os.path.join(manifest['base_path'], "heightmap_global.bin")):
         physics.generate_physics_map(manifest)
-        if upload: uploader.upload_file_sync(s3, os.path.join(manifest['base_path'], "heightmap_global.bin"), f"{tid}/heightmap_global.bin")
+        if upload: 
+            uploader.upload_file_sync(s3, os.path.join(manifest['base_path'], "heightmap_global.bin"), f"{tid}/heightmap_global.bin")
 
     # 3. Logic Map
     if not os.path.exists(os.path.join(manifest['base_path'], "data.png")):
         logic.generate_logic_map(manifest)
-        if upload: uploader.upload_file_sync(s3, os.path.join(manifest['base_path'], "data.png"), f"{tid}/data.png")
+        if upload: 
+            uploader.upload_file_sync(s3, os.path.join(manifest['base_path'], "data.png"), f"{tid}/data.png")
+
+    # 4. Vector Cache (New Step)
+    # Fetch vectors once, save to disk, and upload.
+    vec_path = os.path.join(manifest['base_path'], "vectors.json")
+    if not os.path.exists(vec_path):
+        lib.logger.info("   💾 Caching Vectors for Distribution...")
+        try:
+            raw_vectors = fetcher.fetch_vectors(manifest)
+            with open(vec_path, 'w') as f:
+                json.dump(raw_vectors, f)
+            if upload:
+                uploader.upload_file_sync(s3, vec_path, f"{tid}/vectors.json")
+        except Exception as e:
+            lib.logger.error(f"   ❌ Vector fetch failed: {e}")
 
     lib.logger.info(f"✨ Foundation Complete.")
 
