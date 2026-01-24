@@ -10,10 +10,10 @@ on:
       mode:
         description: 'Build Mode'
         required: true
-        default: 'test_center'
+        default: 'sharded_20'
         type: choice
         options:
-          - test_center   # Golden Swarm (16 Runners) - Super Fast
+          - test_center   # Golden Swarm (16 Runners) - Fast
           - sharded_20    # Full Theatre (20 Runners) - Production
       upload:
         description: 'Upload to R2'
@@ -26,54 +26,8 @@ on:
 
 jobs:
   # ------------------------------------------------------------------
-  # JOB 1: GOLDEN SWARM (Dev/Test)
-  # Runs 16 parallel workers. Each worker builds ONE tile of the 4x4 center.
-  # ------------------------------------------------------------------
-  bake_golden_swarm:
-    if: ${{ inputs.mode == 'test_center' }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # 16 Workers for 16 Tiles
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-        
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-      
-      - name: Set up Python
-        uses: actions/setup-python@v4
-        with:
-          python-version: "3.10"
-          
-      - name: Install System Libs
-        run: sudo apt-get install -y pngquant libgl1
-
-      - name: Install Python Dependencies
-        run: pip install -r requirements.txt
-        
-      - name: Bake Tile (Shard ${{ matrix.shard }})
-        env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          PYTHONPATH: ${{ github.workspace }}
-        run: |
-          FLAGS=""
-          if [[ "${{ inputs.force }}" == "true" ]]; then FLAGS="$FLAGS --force"; fi
-          if [[ "${{ inputs.upload }}" == "true" ]]; then FLAGS="$FLAGS --upload"; fi
-
-          python bake_assets.py ${{ inputs.theatre_id }} \
-            --sector center \
-            --shard-id ${{ matrix.shard }} \
-            --shard-count 16 \
-            --check-cloud \
-            $FLAGS
-
-  # ------------------------------------------------------------------
-  # JOB 2: PRODUCTION SHARDED RUNNER (Full Theatre)
-  # Runs 20 parallel jobs using Modulo Sharding (Card Dealer Strategy)
+  # JOB 1: PRODUCTION SHARDED RUNNER
+  # Runs 20 parallel jobs using Modulo Sharding.
   # ------------------------------------------------------------------
   bake_sharded:
     if: ${{ inputs.mode == 'sharded_20' }}
@@ -81,7 +35,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 20 Workers (IDs 0-19)
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         
     steps:
@@ -115,3 +68,72 @@ jobs:
             --shard-count 20 \
             --check-cloud \
             $FLAGS
+
+  # ------------------------------------------------------------------
+  # JOB 2: GOLDEN SWARM (Dev/Test)
+  # ------------------------------------------------------------------
+  bake_golden_swarm:
+    if: ${{ inputs.mode == 'test_center' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.10"
+      - name: Install System Libs
+        run: sudo apt-get install -y pngquant libgl1
+      - name: Install Python Dependencies
+        run: pip install -r requirements.txt
+      - name: Bake Tile (Shard ${{ matrix.shard }})
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python bake_assets.py ${{ inputs.theatre_id }} \
+            --sector center \
+            --shard-id ${{ matrix.shard }} \
+            --shard-count 16 \
+            --check-cloud \
+            --upload
+
+  # ------------------------------------------------------------------
+  # JOB 3: THEATRE AUDIT
+  # Runs after bake jobs to verify cloud inventory completeness.
+  # ------------------------------------------------------------------
+  audit_theatre:
+    needs: [bake_sharded, bake_golden_swarm]
+    if: always() # Run even if a shard fails, to see the specific gaps
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.10"
+          
+      - name: Install Dependencies
+        run: pip install -r requirements.txt
+        
+      - name: Audit R2 Inventory
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          # 1. Download manifest/vectors to know the 'Intent'
+          python fetch_foundation.py fetch ${{ inputs.theatre_id }}
+          
+          # 2. Run the Audit against Cloud
+          python audit_theatre.py ${{ inputs.theatre_id }} --cloud
