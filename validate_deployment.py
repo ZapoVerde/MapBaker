@@ -1,19 +1,13 @@
 """
 @file scripts/validate_deployment.py
-@stamp 2026-01-25T00:00:00Z
+@stamp 2026-01-25T01:15:00Z
 @architectural-role Quality Assurance (Remote)
 @description Scans the remote R2 storage to verify the integrity of the deployment.
-             Performs lightweight Header checks (Range Requests) to validate
-             Magic bytes and File Size consistency without downloading full assets.
+             Updated to correctly handle stripped magic bytes from binary_utils.
 @core-principles
-  1. LIGHTWEIGHT: Uses HTTP Range requests (bytes=0-31) to avoid bandwidth costs.
-  2. SIZE INTEGRITY: Compares S3 Object Size vs Header Payload Size to detect truncated uploads.
-  3. ZERO TOLERANCE: Any corrupted file triggers a non-zero exit code.
-@contract
-  assertions:
-    purity: stateful
-    state_ownership: [r2_connection]
-    external_io: [https_get, stdout]
+  1. LIGHTWEIGHT: Uses HTTP Range requests (bytes=0-31).
+  2. SIZE INTEGRITY: Compares S3 Size vs Header Payload.
+  3. COMPATIBILITY: Matches binary_utils null-stripping behavior.
 """
 
 import argparse
@@ -29,9 +23,6 @@ import config
 import binary_utils
 
 def validate_remote(tid):
-    """
-    Scans R2 for all bundles in a theatre and verifies their headers.
-    """
     try:
         s3 = uploader.get_client()
     except Exception as e:
@@ -40,30 +31,30 @@ def validate_remote(tid):
 
     prefix = f"{tid}/bundles/composite/16/"
     print(f"🔍 Validating Remote Deployment: {prefix}")
-    print(f"   Bucket: {config.R2_BUCKET_NAME}")
     
     paginator = s3.get_paginator('list_objects_v2')
     pages = paginator.paginate(Bucket=config.R2_BUCKET_NAME, Prefix=prefix)
     
-    total = 0
-    valid = 0
-    invalid = 0
+    total_objects = 0
+    valid_bundles = 0
+    corrupt_bundles = 0
+    total_bytes = 0
     
     for page in pages:
         if 'Contents' not in page:
             continue
         
         for obj in page['Contents']:
-            total += 1
             key = obj['Key']
             s3_size = obj['Size']
             
-            # Skip folders or zero-byte placeholders
-            if s3_size == 0:
-                continue
+            if s3_size == 0: continue
+            
+            total_objects += 1
+            total_bytes += s3_size
 
             try:
-                # 1. Fetch Header (First 32 bytes)
+                # Range Request for Header
                 response = s3.get_object(
                     Bucket=config.R2_BUCKET_NAME, 
                     Key=key, 
@@ -71,55 +62,56 @@ def validate_remote(tid):
                 )
                 header_bytes = response['Body'].read()
                 
-                # 2. Check Magic & Structure
-                if len(header_bytes) < 32:
-                    print(f"   ❌ [TRUNCATED] {key}: Header incomplete ({len(header_bytes)} bytes)")
-                    invalid += 1
-                    continue
-                    
-                # Parse using authoritative library
+                # read_header returns magic with nulls stripped
                 magic, ver, type_id, count, payload_size = binary_utils.read_header(io.BytesIO(header_bytes))
                 
-                # 3. Check Magic
-                if magic != b'GSALPAK\x00':
+                # Check Integrity
+                is_valid = True
+                
+                # GSALPAK\x00 (8 bytes) is stripped to GSALPAK (7 bytes)
+                if magic != b'GSALPAK': 
+                    is_valid = False
                     clean_magic = magic.decode('utf-8', errors='ignore')
-                    print(f"   ❌ [BAD MAGIC] {key}: Expected GSALPAK, got '{clean_magic}'")
-                    invalid += 1
-                    continue
+                    print(f"   ❌ [BAD MAGIC] {key}: Got '{clean_magic}'")
                 
-                # 4. Check Size Consistency
-                # The file on disk MUST equal Header(32) + Payload Size
-                expected_size = 32 + payload_size
+                if s3_size != (32 + payload_size): 
+                    is_valid = False
+                    print(f"   ⚠️  [CORRUPT]   {key}: Size mismatch")
                 
-                if s3_size != expected_size:
-                    print(f"   ⚠️  [CORRUPT]   {key}: S3 Size ({s3_size}) != Header Claim ({expected_size})")
-                    invalid += 1
-                    continue
+                if is_valid:
+                    valid_bundles += 1
+                else:
+                    corrupt_bundles += 1
                     
-                valid += 1
-                if total % 500 == 0:
-                    print(f"   ... Verified {total} bundles ...")
+                if total_objects % 500 == 0:
+                    print(f"   ... Scanned {total_objects} bundles ...")
                     
             except Exception as e:
                 print(f"   ❌ [ERROR]     {key}: {e}")
-                invalid += 1
+                corrupt_bundles += 1
 
+    print("\n" + "="*60)
+    print(f"DEPLOYMENT SUMMARY: {tid}")
+    print("="*60)
+    print(f"   Total Bundles:   {total_objects}")
+    print(f"   Total Size:      {total_bytes / (1024*1024):.2f} MB")
+    print(f"   Average Bundle:  {(total_bytes / total_objects) / 1024:.1f} KB" if total_objects > 0 else "   N/A")
     print("-" * 60)
-    print(f"Deployment Report for '{tid}':")
-    print(f"   Total Objects: {total}")
-    print(f"   ✅ Integrity OK: {valid}")
-    print(f"   ❌ Corrupt/Fail: {invalid}")
+    print(f"   ✅ Healthy:      {valid_bundles}")
+    print(f"   ❌ Corrupt:      {corrupt_bundles}")
+    print("="*60)
     
-    if invalid > 0:
-        print(f"🚨 VALIDATION FAILED. {invalid} corrupt files detected.")
+    if corrupt_bundles > 0:
         sys.exit(1)
-    else:
-        print("✨ All checks passed. Deployment is healthy.")
-        sys.exit(0)
+    
+    if total_objects == 0:
+        print("⚠️  Warning: No bundles found in path!")
+        sys.exit(1)
+
+    print("✨ Integrity Audit Passed.")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Grid Salvo Remote Validator")
-    parser.add_argument("id", help="Theatre ID (e.g. krasnovia_gap)")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("id")
     args = parser.parse_args()
-    
     validate_remote(args.id)

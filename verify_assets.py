@@ -1,13 +1,12 @@
 """
 @file scripts/verify_assets.py
-@stamp 2025-12-29T17:30:00+08:00
-@architectural-role Quality Assurance
+@stamp 2026-01-25T01:30:00Z
+@architectural-role Quality Assurance (Local)
 @description Audits generated binary assets for Spec A5/A10 compliance.
-             Validates headers, magic bytes, file sizes, and internal struct alignment.
-             Uses the authoritative 'binary_utils' library for header parsing.
+             Updated to match binary_utils null-stripping behavior for magic bytes.
 @core-principles
-  1. SINGLE TRUTH: Uses binary_utils to define the header structure.
-  2. NON-DESTRUCTIVE: Reads files in 'rb' mode only.
+  1. SINGLE TRUTH: Uses binary_utils for authoritative header parsing.
+  2. NON-DESTRUCTIVE: Read-only access to local filesystem.
   3. SPEC COMPLIANCE: Enforces A2 Universal Header rules.
 @contract
   assertions:
@@ -28,12 +27,13 @@ import theatre_lib as lib
 import binary_utils
 
 # --- SPECIFICATION CONSTANTS ---
+# Keys are stripped of trailing nulls to match binary_utils.read_header()
 MAGIC_MAP = {
     b'GSALBLDG': 'Building Geometry',
     b'GSALIDX_': 'Building Index',
     b'GSALRUBL': 'Rubble Manifest',
     b'GSALHMAP': 'Heightmap',
-    b'GSALPAK\x00': 'Satellite Bundle',
+    b'GSALPAK':  'Satellite Bundle',
     b'GSALVPAK': 'Vector Bundle'
 }
 
@@ -48,28 +48,26 @@ def validate_binary(path):
         
     try:
         with open(path, 'rb') as f:
-            # Use the shared library to read the header
+            # read_header returns magic with nulls stripped
             magic, ver, type_id, count, payload_size = binary_utils.read_header(f)
         
         # 1. Magic Check
         if magic not in MAGIC_MAP:
-            # Clean up null bytes for printing
-            safe_magic = magic.replace(b'\x00', b'.').decode('utf-8', errors='ignore')
-            print(f"   ❌ [FAIL] {os.path.basename(path)}: Invalid Magic '{safe_magic}'")
+            clean_magic = magic.decode('utf-8', errors='ignore')
+            print(f"   ❌ [FAIL] {os.path.basename(path)}: Invalid Magic '{clean_magic}'")
             return False
             
         # 2. Payload Size Check
-        # Total File Size = Header Size + Payload Size
-        expected_total = binary_utils.HEADER_SIZE + payload_size
+        # Total File Size = Header Size (32) + Payload Size
+        expected_total = 32 + payload_size
         
         if size != expected_total:
             print(f"   ❌ [FAIL] {os.path.basename(path)}: Size Mismatch. Header says {expected_total}, Disk says {size}")
             return False
             
-        # 3. Item Count Heuristics (Optional)
-        # e.g., Index file width = count. Payload should be count * 32.
+        # 3. Item Count Heuristics for Index files
         if magic == b'GSALIDX_':
-            # Index Entry is 32 bytes (defined in packer.py)
+            # Index Entry is 32 bytes
             expected_payload = count * 32
             if payload_size != expected_payload:
                 print(f"   ⚠️  [WARN] {os.path.basename(path)}: Index count {count} * 32 ({expected_payload}) != payload {payload_size}")
@@ -88,16 +86,20 @@ def validate_texture(path):
     """
     Simple check for KTX2 header.
     """
-    with open(path, 'rb') as f:
-        magic = f.read(12)
-        
-    # KTX2 Magic: «KTX 20»\r\n\x1A\n
-    expected = b'\xABKTX 20\xBB\r\n\x1A\n'
-    if magic == expected:
-        print(f"   ✅ [PASS] {os.path.basename(path):<25} | Type: KTX2 Texture       | Valid Header")
-        return True
-    else:
-        print(f"   ❌ [FAIL] {os.path.basename(path)}: Invalid KTX2 Magic")
+    try:
+        with open(path, 'rb') as f:
+            magic = f.read(12)
+            
+        # KTX2 Magic: «KTX 20»\r\n\x1A\n
+        expected = b'\xABKTX 20\xBB\r\n\x1A\n'
+        if magic == expected:
+            print(f"   ✅ [PASS] {os.path.basename(path):<25} | Type: KTX2 Texture       | Valid Header")
+            return True
+        else:
+            print(f"   ❌ [FAIL] {os.path.basename(path)}: Invalid KTX2 Magic")
+            return False
+    except Exception as e:
+        print(f"   ❌ [FAIL] {os.path.basename(path)}: Error {e}")
         return False
 
 def run_audit(theatre_id):
@@ -118,30 +120,28 @@ def run_audit(theatre_id):
         'monolith.ktx2': validate_texture
     }
     
-    for fname, validator in files.items():
+    for fname, validator_fn in files.items():
         fpath = os.path.join(base_dir, fname)
         if os.path.exists(fpath):
-            validator(fpath)
+            validator_fn(fpath)
         else:
-            # monolith.ktx2 might be missing if we haven't run compression yet
-            # monolith_raw.png is not a runtime asset, so skipping it here
+            # Skip if file hasn't been generated yet
             pass 
 
     # 2. Tile Assets (Sample)
-    # Check the 'temp' directory or 'bundles' depending on pipeline state.
-    # The new pipeline bundles directly.
     print("\n--- Bundles (Sampling) ---")
     bundle_dir = os.path.join(base_dir, "bundles", "composite", "16")
     
     if os.path.exists(bundle_dir):
-        count = 0
-        for f in os.listdir(bundle_dir):
-            if f.endswith('.pak'):
+        paks = [f for f in os.listdir(bundle_dir) if f.endswith('.pak')]
+        if not paks:
+            print("   ⚠️  No bundles found.")
+        else:
+            count = 0
+            for f in paks:
                 validate_binary(os.path.join(bundle_dir, f))
                 count += 1
                 if count >= 5: break
-        if count == 0:
-            print("   ⚠️  No bundles found.")
     else:
          print("   ⚠️  Bundle directory missing.")
 
