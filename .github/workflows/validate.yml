@@ -1,0 +1,33 @@
+name: Validation Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      theatre_id:
+        description: 'Theatre ID'
+        required: true
+        default: 'krasnovia_gap'
+
+jobs:
+  validate_remote:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.10"
+          
+      - name: Install Dependencies
+        run: pip install -r requirements.txt
+        
+      - name: Run Integrity Scan
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python scripts/validate_deployment.py ${{ inputs.theatre_id }}
